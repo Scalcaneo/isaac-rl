@@ -84,6 +84,9 @@ class IsaacCombatEnv(gym.Env):
         self.visited_rooms = set()
         self.prev_collectible_count = 0
         self.step_count = 0
+        self.prev_item_count = 0
+        self.prev_is_clear = True
+        self.prev_pickup_count = 0
 
     def _ensure_connected(self):
         if self.conn is None:
@@ -107,28 +110,29 @@ class IsaacCombatEnv(gym.Env):
         br_x, br_y = float(parts[9]), float(parts[10])
         is_clear = int(parts[11]) == 1
         room_type = int(parts[12])
+        item_count = int(parts[13])
 
         enemies = []
-        if len(parts) > 13 and parts[13]:
-            for item in parts[13].split(";"):
+        if len(parts) > 14 and parts[14]:
+            for item in parts[14].split(";"):
                 ex, ey, evx, evy, ehp = map(float, item.split(","))
                 enemies.append((ex, ey, evx, evy, ehp))
 
         projectiles = []
-        if len(parts) > 14 and parts[14]:
-            for item in parts[14].split(";"):
+        if len(parts) > 15 and parts[15]:
+            for item in parts[15].split(";"):
                 bx, by, bvx, bvy = map(float, item.split(","))
                 projectiles.append((bx, by, bvx, bvy))
 
         doors = []
-        if len(parts) > 15 and parts[15]:
-            for item in parts[15].split(";"):
+        if len(parts) > 16 and parts[16]:
+            for item in parts[16].split(";"):
                 dx, dy, is_open, target_type = map(float, item.split(","))
                 doors.append((dx, dy, int(is_open), int(target_type)))
 
         pickups = []
-        if len(parts) > 16 and parts[16]:
-            for item in parts[16].split(";"):
+        if len(parts) > 17 and parts[17]:
+            for item in parts[17].split(";"):
                 ix, iy, variant, subtype = map(float, item.split(","))
                 pickups.append((ix, iy, int(variant), int(subtype)))
 
@@ -141,6 +145,7 @@ class IsaacCombatEnv(gym.Env):
             "bounds": (tl_x, tl_y, br_x, br_y),
             "is_clear": is_clear,
             "room_type": room_type,
+            "item_count": item_count,
             "enemies": enemies,
             "projectiles": projectiles,
             "doors": doors,
@@ -238,17 +243,16 @@ class IsaacCombatEnv(gym.Env):
         super().reset(seed=seed)
         self._ensure_connected()
 
-        if seed is not None:
-            self.conn.sendall(f"RESET {int(seed)}\n".encode("utf-8"))
-        else:
-            self.conn.sendall(b"RESET\n")
+        self.conn.sendall(b"RESET\n")
 
         state = self._read_state_packet()
         self.prev_hp = state["hp"]
         self.prev_total_enemy_hp = sum(e[4] for e in state["enemies"])
         self.prev_room_sig = self._get_room_signature(state)
         self.visited_rooms = {self.prev_room_sig}
-        self.prev_collectible_count = sum(1 for p in state["pickups"] if p[2] == 100)
+        self.prev_item_count = state["item_count"]
+        self.prev_pickup_count = len(state["pickups"])
+        self.prev_is_clear = state["is_clear"]
         self.step_count = 0
 
         return self._build_obs(state), {}
@@ -266,36 +270,46 @@ class IsaacCombatEnv(gym.Env):
         curr_hp = state["hp"]
         curr_enemy_hp = sum(e[4] for e in state["enemies"])
         curr_room_sig = self._get_room_signature(state)
-        curr_collectibles = sum(1 for p in state["pickups"] if p[2] == 100)
-
+        curr_item_count = state["item_count"]
+        curr_pickup_count = len(state["pickups"])
         same_room = (curr_room_sig == self.prev_room_sig)
 
-        # 1. Combat rewards (only compute enemy HP delta within the same room)
-        if same_room:
-            damage_dealt = max(0.0, self.prev_total_enemy_hp - curr_enemy_hp)
-        else:
-            damage_dealt = 0.0
-
+        # 1. Combat & survival rewards (rebalanced so fighting beats stalling)
+        damage_dealt = max(0.0, self.prev_total_enemy_hp - curr_enemy_hp) if same_room else 0.0
         damage_taken = max(0.0, self.prev_hp - curr_hp)
-        reward = (0.05 * damage_dealt) - (1.0 * damage_taken) - 0.005
+        reward = (0.08 * damage_dealt) - (0.5 * damage_taken) - 0.01
 
-        # 2. Exploration reward: entering a brand-new room
+        # 2. Room clear bonus
+        if same_room and state["is_clear"] and not self.prev_is_clear:
+            reward += 1.5
+
+        # 3. Anti-corner-camping & movement shaping
+        obs = self._build_obs(state)
+        norm_x, norm_y = abs(obs[0]), abs(obs[1])
+        speed = math.hypot(state["vel"][0], state["vel"][1])
+        if norm_x > 0.85 and norm_y > 0.85:
+            reward -= 0.02  # Penalize wedging into room corners
+        if speed < 0.5:
+            reward -= 0.01  # Penalize standing still
+
+        # 4. Exploration reward: entering a brand-new room
         if curr_room_sig not in self.visited_rooms:
             self.visited_rooms.add(curr_room_sig)
-            reward += 0.5
-            # Extra bonus for discovering a Treasure Room (4)
-            if state["room_type"] == 4:
-                reward += 0.75
+            reward += 0.75
+            if state["room_type"] == 4:  # Treasure Room bonus
+                reward += 1.0
 
-        # 3. Item pickup reward: pedestal collectible disappeared while staying in the same room
-        if same_room and curr_collectibles < self.prev_collectible_count:
-            reward += 1.5
+        # 5. Item & pickup rewards
+        if curr_item_count > self.prev_item_count:
+            reward += 2.5  # Picked up a passive/active pedestal item!
+        elif same_room and curr_pickup_count < self.prev_pickup_count:
+            reward += 0.25  # Picked up a heart, coin, bomb, or key
 
         terminated = False
         truncated = False
 
         if curr_hp <= 0:
-            reward -= 2.0
+            reward -= 1.5
             terminated = True
         elif self.step_count >= self.max_steps:
             truncated = True
@@ -303,9 +317,11 @@ class IsaacCombatEnv(gym.Env):
         self.prev_hp = curr_hp
         self.prev_total_enemy_hp = curr_enemy_hp
         self.prev_room_sig = curr_room_sig
-        self.prev_collectible_count = curr_collectibles
+        self.prev_item_count = curr_item_count
+        self.prev_pickup_count = curr_pickup_count
+        self.prev_is_clear = state["is_clear"]
 
-        return self._build_obs(state), float(reward), terminated, truncated, {}
+        return obs, float(reward), terminated, truncated, {}
 
     def close(self):
         if self.conn:

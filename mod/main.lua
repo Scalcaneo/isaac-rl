@@ -4,7 +4,7 @@ local socket = require("socket")
 -- Configuration
 local HOST = "127.0.0.1"
 local PORT = 5555
-local FRAME_SKIP = 4  -- Agent makes a decision every 4 game ticks (15 Hz)
+local FRAME_SKIP = 6  -- Agent makes a decision every 6 game ticks
 
 -- State variables
 local tcp = nil
@@ -56,6 +56,7 @@ local function serialize_state()
     local max_hp = player:GetMaxHearts()
     local is_clear = room:IsClear() and 1 or 0
     local room_type = room:GetType()
+    local item_count = player:GetCollectibleCount()
 
     local tl = room:GetTopLeftPos()
     local br = room:GetBottomRightPos()
@@ -91,8 +92,8 @@ local function serialize_state()
                 entity.Position.X, entity.Position.Y, entity.Velocity.X, entity.Velocity.Y
             ))
         elseif entity.Type == EntityType.ENTITY_PICKUP then
-            -- Filter out empty pedestals (SubType == 0)
-            if entity.Variant ~= PickupVariant.PICKUP_COLLECTIBLE or entity.SubType > 0 then
+            -- Filter out empty pedestals and paid shop items
+            if not entity:IsShopItem() and (entity.Variant ~= PickupVariant.PICKUP_COLLECTIBLE or entity.SubType > 0) then
                 table.insert(pickups, string.format(
                     "%.1f,%.1f,%d,%d",
                     entity.Position.X, entity.Position.Y, entity.Variant, entity.SubType
@@ -102,9 +103,9 @@ local function serialize_state()
     end
 
     return string.format(
-        "%d|%d|%d|%.1f|%.1f|%.2f|%.2f|%.1f|%.1f|%.1f|%.1f|%d|%d|%s|%s|%s|%s\n",
+        "%d|%d|%d|%.1f|%.1f|%.2f|%.2f|%.1f|%.1f|%.1f|%.1f|%d|%d|%d|%s|%s|%s|%s\n",
         tick_counter, hp, max_hp, pos.X, pos.Y, vel.X, vel.Y,
-        tl.X, tl.Y, br.X, br.Y, is_clear, room_type,
+        tl.X, tl.Y, br.X, br.Y, is_clear, room_type, item_count,
         table.concat(enemies, ";"),
         table.concat(projectiles, ";"),
         table.concat(doors, ";"),

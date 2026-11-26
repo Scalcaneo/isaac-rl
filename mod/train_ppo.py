@@ -86,7 +86,7 @@ def train():
     gamma = 0.99               # Discount factor (~6.6s effective horizon at 15 Hz)
     gae_lambda = 0.95
     clip_coef = 0.2
-    ent_coef = 0.015           # Encourages exploring rooms & shooting directions
+    ent_coef = 0.03            # Encourages exploring rooms & shooting directions
     vf_coef = 0.5
     max_grad_norm = 0.5
     checkpoint_dir = "checkpoints"
@@ -95,7 +95,7 @@ def train():
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     print(f"[PPO] Training on device: {device}")
 
-    env = IsaacCombatEnv(host="0.0.0.0", port=5555, max_steps=1800)
+    env = IsaacCombatEnv(host="0.0.0.0", port=5555, max_steps=900)
     obs_dim = env.observation_space.shape[0]
     move_dim, shoot_dim = env.action_space.nvec
 
