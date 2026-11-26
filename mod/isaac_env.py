@@ -9,7 +9,7 @@ class IsaacCombatEnv(gym.Env):
     """
     Custom Gymnasium environment for room-to-room combat and exploration in The Binding of Isaac.
     Action Space: MultiDiscrete([9, 5]) -> 9 move directions x 5 shoot directions.
-    Observation Space: Box(90,) -> player (6) + room_type (6) + enemies (25) + projectiles (25) + doors (16) + pickups (12).
+    Observation Space: Box(92,) -> player (6) + room_type (8) + enemies (25) + projectiles (25) + doors (16) + pickups (12).
     """
 
     metadata = {"render_modes": ["human"]}
@@ -34,16 +34,44 @@ class IsaacCombatEnv(gym.Env):
         (1.0, 0.0),
     ]
 
-    # Isaac RoomType enum mapping to 6 one-hot buckets:
-    # [Normal, Shop, Treasure, Boss, Secret/SuperSecret, Curse/Other]
+    # 8 distinct room buckets:
+    # 0: Normal | 1: Treasure/Planetarium/Library | 2: Boss/MiniBoss | 3: Shop/Arcade/Vault
+    # 4: Secret/SuperSecret | 5: Devil/Angel | 6: Sacrifice | 7: Curse/Challenge/Other
     ROOM_TYPE_BUCKETS = {
         1: 0,   # ROOM_DEFAULT
-        2: 1,   # ROOM_SHOP
-        4: 2,   # ROOM_TREASURE
-        5: 3,   # ROOM_BOSS
+        4: 1,   # ROOM_TREASURE
+        12: 1,  # ROOM_LIBRARY
+        24: 1,  # ROOM_PLANETARIUM
+        5: 2,   # ROOM_BOSS
+        6: 2,   # ROOM_MINIBOSS
+        2: 3,   # ROOM_SHOP
+        9: 3,   # ROOM_ARCADE
+        20: 3,  # ROOM_CHEST (Vault)
+        21: 3,  # ROOM_DICE
         7: 4,   # ROOM_SECRET
         8: 4,   # ROOM_SUPERSECRET
-        10: 5,  # ROOM_CURSE
+        14: 5,  # ROOM_DEVIL
+        15: 5,  # ROOM_ANGEL
+        13: 6,  # ROOM_SACRIFICE
+        10: 7,  # ROOM_CURSE
+        11: 7,  # ROOM_CHALLENGE
+    }
+
+    # Immediate shaping bonus/penalty upon discovering a room type for the first time
+    ROOM_DISCOVERY_REWARD = {
+        1: 0.75,    # Normal room
+        4: 1.75,    # Treasure room
+        12: 1.50,   # Library
+        24: 1.75,   # Planetarium
+        5: 1.25,    # Boss room
+        6: 0.85,    # Mini-boss
+        2: 0.50,    # Shop
+        7: 1.25,    # Secret room
+        8: 1.25,    # Super secret room
+        14: 1.50,   # Devil room
+        15: 1.50,   # Angel room
+        13: -0.40,  # Sacrifice room (avoid center spikes)
+        10: -0.40,  # Curse room (costs health to enter/exit)
     }
 
     MAX_ENEMIES = 5
@@ -51,18 +79,18 @@ class IsaacCombatEnv(gym.Env):
     MAX_DOORS = 4
     MAX_PICKUPS = 3
 
-    def __init__(self, host: str = "0.0.0.0", port: int = 5555, max_steps: int = 1800):
+    def __init__(self, host: str = "0.0.0.0", port: int = 5555, max_steps: int = 900):
         super().__init__()
         self.host = host
         self.port = port
-        self.max_steps = max_steps  # 1800 steps * 4 ticks = 2 minutes per episode
+        self.max_steps = max_steps
 
         self.action_space = spaces.MultiDiscrete([len(self.MOVE_MAP), len(self.SHOOT_MAP)])
 
-        # 6 (self) + 6 (room one-hot) + 25 (enemies) + 25 (projectiles) + 16 (doors) + 12 (pickups) = 90
+        # 6 (self) + 8 (room one-hot) + 25 (enemies) + 25 (projectiles) + 16 (doors) + 12 (pickups) = 92
         obs_dim = (
             6
-            + 6
+            + 8
             + (self.MAX_ENEMIES * 5)
             + (self.MAX_PROJECTILES * 5)
             + (self.MAX_DOORS * 4)
@@ -77,16 +105,14 @@ class IsaacCombatEnv(gym.Env):
         self.conn = None
         self.stream = None
 
-        # Tracking state for reward shaping
         self.prev_hp = None
         self.prev_total_enemy_hp = None
         self.prev_room_sig = None
         self.visited_rooms = set()
-        self.prev_collectible_count = 0
-        self.step_count = 0
         self.prev_item_count = 0
-        self.prev_is_clear = True
         self.prev_pickup_count = 0
+        self.prev_is_clear = True
+        self.step_count = 0
 
     def _ensure_connected(self):
         if self.conn is None:
@@ -158,8 +184,8 @@ class IsaacCombatEnv(gym.Env):
         return (state["room_type"], round(bx1), round(by1), round(bx2), round(by2), door_sig)
 
     def _encode_room_type(self, room_type: int) -> list:
-        vec = [0.0] * 6
-        bucket = self.ROOM_TYPE_BUCKETS.get(room_type, 5)
+        vec = [0.0] * 8
+        bucket = self.ROOM_TYPE_BUCKETS.get(room_type, 7)
         vec[bucket] = 1.0
         return vec
 
@@ -182,7 +208,7 @@ class IsaacCombatEnv(gym.Env):
             1.0 if state["is_clear"] else 0.0,
         ]
 
-        # 2. Current room type one-hot (6 floats)
+        # 2. Current room type one-hot (8 floats)
         obs.extend(self._encode_room_type(state["room_type"]))
 
         # 3. Nearest MAX_ENEMIES (25 floats)
@@ -214,7 +240,7 @@ class IsaacCombatEnv(gym.Env):
             state["doors"], key=lambda d: math.hypot(d[0] - px, d[1] - py)
         )[: self.MAX_DOORS]
         for dx_pos, dy_pos, is_open, target_type in sorted_doors:
-            target_bucket = self.ROOM_TYPE_BUCKETS.get(target_type, 5) / 5.0
+            target_bucket = self.ROOM_TYPE_BUCKETS.get(target_type, 7) / 7.0
             obs.extend([
                 (dx_pos - px) / room_w,
                 (dy_pos - py) / room_h,
@@ -274,7 +300,7 @@ class IsaacCombatEnv(gym.Env):
         curr_pickup_count = len(state["pickups"])
         same_room = (curr_room_sig == self.prev_room_sig)
 
-        # 1. Combat & survival rewards (rebalanced so fighting beats stalling)
+        # 1. Combat & survival rewards
         damage_dealt = max(0.0, self.prev_total_enemy_hp - curr_enemy_hp) if same_room else 0.0
         damage_taken = max(0.0, self.prev_hp - curr_hp)
         reward = (0.08 * damage_dealt) - (0.5 * damage_taken) - 0.01
@@ -283,27 +309,28 @@ class IsaacCombatEnv(gym.Env):
         if same_room and state["is_clear"] and not self.prev_is_clear:
             reward += 1.5
 
-        # 3. Anti-corner-camping & movement shaping
+        # 3. Anti-corner-camping & cleared-room loitering penalties
         obs = self._build_obs(state)
         norm_x, norm_y = abs(obs[0]), abs(obs[1])
         speed = math.hypot(state["vel"][0], state["vel"][1])
         if norm_x > 0.85 and norm_y > 0.85:
-            reward -= 0.02  # Penalize wedging into room corners
+            reward -= 0.02
         if speed < 0.5:
-            reward -= 0.01  # Penalize standing still
+            reward -= 0.01
+        if state["is_clear"] and curr_pickup_count == 0:
+            # Push Isaac to leave empty/cleared rooms (prevents dead-end camping in Sacrifice/Treasure rooms)
+            reward -= 0.02
 
-        # 4. Exploration reward: entering a brand-new room
+        # 4. Room-type-aware exploration reward
         if curr_room_sig not in self.visited_rooms:
             self.visited_rooms.add(curr_room_sig)
-            reward += 0.75
-            if state["room_type"] == 4:  # Treasure Room bonus
-                reward += 1.0
+            reward += self.ROOM_DISCOVERY_REWARD.get(state["room_type"], 0.40)
 
         # 5. Item & pickup rewards
         if curr_item_count > self.prev_item_count:
-            reward += 2.5  # Picked up a passive/active pedestal item!
+            reward += 2.5
         elif same_room and curr_pickup_count < self.prev_pickup_count:
-            reward += 0.25  # Picked up a heart, coin, bomb, or key
+            reward += 0.25
 
         terminated = False
         truncated = False

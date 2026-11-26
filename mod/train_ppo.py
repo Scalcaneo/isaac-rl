@@ -79,16 +79,17 @@ class ActorCritic(nn.Module):
 def train():
     # --- Hyperparameters ---
     total_timesteps = 500_000
-    rollout_steps = 512        # Steps collected per PPO update (~34s simulated time)
+    rollout_steps = 512
     batch_size = 128
-    update_epochs = 4
-    learning_rate = 3e-4
-    gamma = 0.99               # Discount factor (~6.6s effective horizon at 15 Hz)
+    update_epochs = 3          # Reduced from 4 to prevent overfitting to a single room
+    learning_rate = 1.5e-4     # Halved from 3e-4 for smoother policy shifts
+    gamma = 0.99
     gae_lambda = 0.95
     clip_coef = 0.2
-    ent_coef = 0.03            # Encourages exploring rooms & shooting directions
+    ent_coef = 0.05            # Increased from 0.03 to keep movement & shooting diverse
     vf_coef = 0.5
     max_grad_norm = 0.5
+    target_kl = 0.03           # Early-stop epochs if policy shifts too abruptly
     checkpoint_dir = "checkpoints"
     os.makedirs(checkpoint_dir, exist_ok=True)
 
@@ -214,6 +215,11 @@ def train():
                     loss.backward()
                     nn.utils.clip_grad_norm_(agent.parameters(), max_grad_norm)
                     optimizer.step()
+                # Stop updating early if KL divergence exceeds target_kl
+                with torch.no_grad():
+                    approx_kl = ((ratio - 1.0) - log_ratio).mean().item()
+                if approx_kl > target_kl:
+                    break
 
             # 4. Logging & Checkpointing
             fps = int(global_step / (time.time() - start_time))
