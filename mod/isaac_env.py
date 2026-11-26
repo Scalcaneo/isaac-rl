@@ -118,6 +118,7 @@ class IsaacCombatEnv(gym.Env):
         if self.conn is None:
             print(f"[IsaacEnv] Waiting for Isaac client on {self.host}:{self.port}...")
             self.conn, addr = self.server_sock.accept()
+            self.conn.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
             self.stream = self.conn.makefile("r", encoding="utf-8")
             print(f"[IsaacEnv] Connected to {addr}!")
 
@@ -309,17 +310,21 @@ class IsaacCombatEnv(gym.Env):
         if same_room and state["is_clear"] and not self.prev_is_clear:
             reward += 1.5
 
-        # 3. Anti-corner-camping & cleared-room loitering penalties
+        # 3. Anti-corner-camping, Sacrifice spike avoidance, & cleared-room loitering
         obs = self._build_obs(state)
         norm_x, norm_y = abs(obs[0]), abs(obs[1])
         speed = math.hypot(state["vel"][0], state["vel"][1])
+
         if norm_x > 0.85 and norm_y > 0.85:
             reward -= 0.02
         if speed < 0.5:
             reward -= 0.01
+        if state["room_type"] == 13 and norm_x < 0.35 and norm_y < 0.35:
+            reward -= 0.15  # Keep Isaac away from center floor spikes in Sacrifice Rooms
         if state["is_clear"] and curr_pickup_count == 0:
-            # Push Isaac to leave empty/cleared rooms (prevents dead-end camping in Sacrifice/Treasure rooms)
-            reward -= 0.02
+            reward -= 0.02  # Push Isaac to exit empty rooms instead of camping a wall
+        if len(state["enemies"]) > 0 and shoot_idx != 0:
+            reward += 0.005  # Prevent shooting suppression after taking damage
 
         # 4. Room-type-aware exploration reward
         if curr_room_sig not in self.visited_rooms:

@@ -89,7 +89,8 @@ local function serialize_state()
                 entity.Position.X, entity.Position.Y, entity.Velocity.X, entity.Velocity.Y
             ))
         elseif entity.Type == EntityType.ENTITY_PICKUP then
-            if not entity:IsShopItem() and (entity.Variant ~= PickupVariant.PICKUP_COLLECTIBLE or entity.SubType > 0) then
+            local pickup = entity:ToPickup()
+            if pickup ~= nil and not pickup:IsShopItem() and (entity.Variant ~= PickupVariant.PICKUP_COLLECTIBLE or entity.SubType > 0) then
                 table.insert(pickups, string.format(
                     "%.1f,%.1f,%d,%d",
                     entity.Position.X, entity.Position.Y, entity.Variant, entity.SubType
@@ -151,7 +152,11 @@ function IsaacRL:on_update()
         return
     end
 
-    local payload = serialize_state()
+    local ok, payload = pcall(serialize_state)
+    if not ok then
+        Isaac.ConsoleOutput("[IsaacRL] Serialize error: " .. tostring(payload) .. "\n")
+        return
+    end
     local bytes, err = tcp:send(payload)
     if not bytes then
         connected = false
