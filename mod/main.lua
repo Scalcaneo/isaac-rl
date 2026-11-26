@@ -4,38 +4,35 @@ local socket = require("socket")
 -- Configuration
 local HOST = "127.0.0.1"
 local PORT = 5555
-local FRAME_SKIP = 6  -- Agent makes a decision every 6 game ticks
+local FRAME_SKIP = 6  -- Agent makes a decision every 6 game ticks (10 Hz)
 
 -- State variables
 local tcp = nil
 local connected = false
 local waiting_for_restart = false
+local restart_retry_ticks = 0
 local current_action = { move_x = 0.0, move_y = 0.0, shoot_x = 0.0, shoot_y = 0.0 }
 local tick_counter = 0
 
--- Convert an integer seed into Isaac's 8-character alphanumeric seed format
-local SEED_CHARS = "ABCDEFGHJKLMNPQRSTWXYZ012346789"
-local function format_isaac_seed(num)
-    local n = math.abs(math.floor(tonumber(num) or 0))
-    local chars = {}
-    for i = 1, 8 do
-        local idx = (n % #SEED_CHARS) + 1
-        chars[i] = string.sub(SEED_CHARS, idx, idx)
-        n = math.floor(n / #SEED_CHARS)
-    end
-    return table.concat(chars, "", 1, 4) .. " " .. table.concat(chars, "", 5, 8)
+local function reset_action()
+    current_action.move_x = 0.0
+    current_action.move_y = 0.0
+    current_action.shoot_x = 0.0
+    current_action.shoot_y = 0.0
 end
 
 -- 1. Connect to Python Server
 local function connect_to_python()
     if tcp then tcp:close() end
     tcp = socket.tcp()
-    tcp:settimeout(10.0)
+    tcp:settimeout(15.0)
     local ok, err = tcp:connect(HOST, PORT)
     if ok then
         tcp:setoption("tcp-nodelay", true)
         connected = true
         waiting_for_restart = false
+        restart_retry_ticks = 0
+        reset_action()
         Isaac.ConsoleOutput("[IsaacRL] Connected to Python server!\n")
     else
         connected = false
@@ -44,7 +41,7 @@ end
 
 -- 2. Serialize Game State
 -- Format:
--- tick|hp|max_hp|px|py|vx|vy|tl_x|tl_y|br_x|br_y|is_clear|room_type|enemies|projectiles|doors|pickups
+-- tick|hp|max_hp|px|py|vx|vy|tl_x|tl_y|br_x|br_y|is_clear|room_type|item_count|enemies|projectiles|doors|pickups
 local function serialize_state()
     local game = Game()
     local room = game:GetRoom()
@@ -75,7 +72,7 @@ local function serialize_state()
         end
     end
 
-    -- Enemies, Projectiles, and Pickups/Items
+    -- Enemies, Projectiles, and Free Pickups/Items
     local enemies = {}
     local projectiles = {}
     local pickups = {}
@@ -92,7 +89,6 @@ local function serialize_state()
                 entity.Position.X, entity.Position.Y, entity.Velocity.X, entity.Velocity.Y
             ))
         elseif entity.Type == EntityType.ENTITY_PICKUP then
-            -- Filter out empty pedestals and paid shop items
             if not entity:IsShopItem() and (entity.Variant ~= PickupVariant.PICKUP_COLLECTIBLE or entity.SubType > 0) then
                 table.insert(pickups, string.format(
                     "%.1f,%.1f,%d,%d",
@@ -126,27 +122,31 @@ end
 
 -- 4. Post-Game-Started Hook (Unblocks IPC once the new run is fully loaded)
 function IsaacRL:on_game_started(is_continued)
-    if waiting_for_restart then
-        waiting_for_restart = false
-        tick_counter = 0
-    end
+    waiting_for_restart = false
+    restart_retry_ticks = 0
+    tick_counter = 0
+    reset_action()
 end
 
--- 5. Main Simulation Tick (Runs 60 times per second)
+-- 5. Main Simulation Tick
 function IsaacRL:on_update()
     tick_counter = tick_counter + 1
 
+    -- Retry restart every 15 ticks if engine ignored it during a room transition
     if waiting_for_restart then
+        restart_retry_ticks = restart_retry_ticks + 1
+        if restart_retry_ticks >= 15 then
+            restart_retry_ticks = 0
+            Isaac.ExecuteCommand("restart")
+        end
         return
     end
 
-    -- Attempt reconnect every 60 ticks (1 sec) if disconnected
     if not connected then
         if tick_counter % 60 == 0 then connect_to_python() end
         return
     end
 
-    -- Only query Python every FRAME_SKIP ticks
     if tick_counter % FRAME_SKIP ~= 0 then
         return
     end
@@ -155,20 +155,22 @@ function IsaacRL:on_update()
     local bytes, err = tcp:send(payload)
     if not bytes then
         connected = false
+        reset_action()
         Isaac.ConsoleOutput("[IsaacRL] Lost connection: " .. tostring(err) .. "\n")
         return
     end
 
-    -- BLOCKING READ: Game pauses here until Python computes the next action
     local reply, recv_err = tcp:receive("*l")
     if not reply then
         connected = false
+        reset_action()
         return
     end
 
     if string.sub(reply, 1, 5) == "RESET" then
         waiting_for_restart = true
-        current_action = { move_x = 0.0, move_y = 0.0, shoot_x = 0.0, shoot_y = 0.0 }
+        restart_retry_ticks = 0
+        reset_action()
         Isaac.ExecuteCommand("restart")
     else
         parse_action(reply)
@@ -177,7 +179,20 @@ end
 
 -- 6. Input Injection Hook
 function IsaacRL:on_input(entity, hook, action)
-    if not connected or entity == nil or entity.Type ~= EntityType.ENTITY_PLAYER then
+    if not connected then
+        return nil
+    end
+
+    -- Prevent co-op Player 2 from ever spawning during training
+    if ButtonAction.ACTION_JOINMULTIPLAYER and action == ButtonAction.ACTION_JOINMULTIPLAYER then
+        if hook == InputHook.IS_ACTION_PRESSED or hook == InputHook.IS_ACTION_TRIGGERED then
+            return false
+        elseif hook == InputHook.GET_ACTION_VALUE then
+            return 0.0
+        end
+    end
+
+    if entity == nil or entity.Type ~= EntityType.ENTITY_PLAYER then
         return nil
     end
 
