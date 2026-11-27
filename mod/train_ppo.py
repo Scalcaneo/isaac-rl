@@ -213,7 +213,7 @@ def train():
 
                     v_loss = nn.functional.smooth_l1_loss(newvalue, b_returns[mb_inds])
                     entropy_loss = entropy.mean()
-                    loss = pg_loss - ent_coef * entropy_loss + v_coef * v_loss
+                    loss = pg_loss - ent_coef * entropy_loss + vf_coef * v_loss
 
                     optimizer.zero_grad()
                     loss.backward()
