@@ -96,7 +96,7 @@ def train():
     max_grad_norm = 0.5
     target_kl = 0.03           # Early-stop epochs if policy shifts too abruptly
     checkpoint_dir = "checkpoints"
-    env = IsaacCombatEnv(host="0.0.0.0", port=5555, max_steps=3000, max_no_progress=250)
+    env = IsaacCombatEnv(host="0.0.0.0", port=5555, max_steps=3000, max_no_progress=450)
     os.makedirs(checkpoint_dir, exist_ok=True)
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
@@ -171,7 +171,7 @@ def train():
                     next_obs_np, _ = env.reset()
 
                 next_obs = torch.tensor(next_obs_np, dtype=torch.float32, device=device)
-                next_done = torch.tensor(float(done), dtype=torch.float32, device=device)
+                next_done = torch.tensor(float(terminated), dtype=torch.float32, device=device)
 
             # 2. Compute Generalized Advantage Estimation (GAE)
             with torch.no_grad():

@@ -75,7 +75,7 @@ class IsaacCombatEnv(gym.Env):
     MAX_DOORS = 4
     MAX_PICKUPS = 3
 
-    def __init__(self, host: str = "0.0.0.0", port: int = 5555, max_steps: int = 3000, max_no_progress: int = 250):
+    def __init__(self, host: str = "0.0.0.0", port: int = 5555, max_steps: int = 3000, max_no_progress: int = 450):
         super().__init__()
         self.host = host
         self.port = port
@@ -189,14 +189,13 @@ class IsaacCombatEnv(gym.Env):
         }
 
     def _update_floor_graph(self, state: dict):
-        """Record room connectivity so BFS can guide Isaac out of dead-end rooms."""
+        """Record room connectivity using ONLY open doors so BFS never traps Isaac at a locked Shop."""
         r_idx = state["room_idx"]
         neighbors = self.room_neighbors.setdefault(r_idx, set())
         has_unvisited = False
         for _, _, is_open, target_type, target_idx in state["doors"]:
-            if target_idx >= 0:
+            if target_idx >= 0 and is_open == 1:
                 neighbors.add(target_idx)
-                # Ignore Sacrifice (13) and Curse (10) rooms as mandatory frontier targets
                 if target_idx not in self.visited_rooms and target_type not in (10, 13):
                     has_unvisited = True
         self.room_has_unvisited[r_idx] = has_unvisited
@@ -458,8 +457,6 @@ class IsaacCombatEnv(gym.Env):
             reward -= 2.0
             terminated = True
         elif self.no_progress_steps >= self.max_no_progress:
-            # Stalled for ~25 seconds without damage, pickups, or new rooms
-            reward -= 0.5
             truncated = True
         elif self.step_count >= self.max_steps:
             truncated = True
