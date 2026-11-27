@@ -3,7 +3,7 @@ local socket = require("socket")
 
 -- Configuration
 local HOST = "127.0.0.1"
-local PORT = 5555
+-- local PORT = 5555
 local FRAME_SKIP = 6  -- Agent makes a decision every 6 game ticks (10 Hz)
 
 -- State variables
@@ -21,22 +21,32 @@ local function reset_action()
     current_action.shoot_y = 0.0
 end
 
+-- Control how many instances for learning parallel
+local BASE_PORT = 5555
+local MAX_INSTANCES = 8
+
 -- 1. Connect to Python Server
 local function connect_to_python()
     if tcp then tcp:close() end
-    tcp = socket.tcp()
-    tcp:settimeout(15.0)
-    local ok, err = tcp:connect(HOST, PORT)
-    if ok then
-        tcp:setoption("tcp-nodelay", true)
-        connected = true
-        waiting_for_restart = false
-        restart_retry_ticks = 0
-        reset_action()
-        Isaac.ConsoleOutput("[IsaacRL] Connected to Python server!\n")
-    else
-        connected = false
+    for offset = 0, MAX_INSTANCES - 1 do
+        local candidate = socket.tcp()
+        candidate:settimeout(0.05)
+        local ok = candidate:connect(HOST, BASE_PORT + offset)
+        if ok then
+            candidate:settimeout(15.0)
+            candidate:setoption("tcp-nodelay", true)
+            tcp = candidate
+            connected = true
+            waiting_for_restart = false
+            restart_retry_ticks = 0
+            reset_action()
+            Isaac.ConsoleOutput("[IsaacRL] Connected on port " .. (BASE_PORT + offset) .. "\n")
+            return
+        else
+            candidate:close()
+        end
     end
+    connected = false
 end
 
 -- Format:

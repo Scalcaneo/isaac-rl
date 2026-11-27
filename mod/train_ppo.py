@@ -102,11 +102,18 @@ def train():
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     print(f"[PPO] Training on device: {device}")
 
-    env = IsaacCombatEnv(host="0.0.0.0", port=5555, max_steps=900)
+    env = IsaacCombatEnv(host="0.0.0.0", port=5555, max_steps=3000, max_no_progress=450)
     obs_dim = env.observation_space.shape[0]
     move_dim, shoot_dim = env.action_space.nvec
 
     agent = ActorCritic(obs_dim, int(move_dim), int(shoot_dim)).to(device)
+
+    # Resume from best checkpoint if available
+    resume_path = os.path.join(checkpoint_dir, "ppo_isaac_best.pt")
+    if os.path.exists(resume_path):
+        agent.load_state_dict(torch.load(resume_path, map_location=device))
+        print(f"[PPO] Resumed weights from {resume_path}")
+        
     optimizer = optim.Adam(agent.parameters(), lr=learning_rate, eps=1e-5)
 
     # Pre-allocate rollout buffers on GPU
