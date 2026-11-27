@@ -42,25 +42,30 @@ def layer_init(layer: nn.Linear, std: float = math.sqrt(2), bias_const: float = 
 class ActorCritic(nn.Module):
     def __init__(self, obs_dim: int, move_dim: int, shoot_dim: int):
         super().__init__()
-        self.trunk = nn.Sequential(
+        # Separate trunks so value-function spikes never overwrite policy weights
+        self.actor_trunk = nn.Sequential(
             layer_init(nn.Linear(obs_dim, 256)),
             nn.Tanh(),
             layer_init(nn.Linear(256, 256)),
             nn.Tanh(),
         )
-        # Small std (0.01) on policy heads ensures near-uniform exploration at step 0
+        self.critic_trunk = nn.Sequential(
+            layer_init(nn.Linear(obs_dim, 256)),
+            nn.Tanh(),
+            layer_init(nn.Linear(256, 256)),
+            nn.Tanh(),
+        )
         self.move_head = layer_init(nn.Linear(256, move_dim), std=0.01)
         self.shoot_head = layer_init(nn.Linear(256, shoot_dim), std=0.01)
-        # Critic value head
         self.critic = layer_init(nn.Linear(256, 1), std=1.0)
 
     def get_value(self, x: torch.Tensor) -> torch.Tensor:
-        return self.critic(self.trunk(x)).squeeze(-1)
+        return self.critic(self.critic_trunk(x)).squeeze(-1)
 
     def get_action_and_value(self, x: torch.Tensor, action: torch.Tensor = None):
-        hidden = self.trunk(x)
-        move_dist = Categorical(logits=self.move_head(hidden))
-        shoot_dist = Categorical(logits=self.shoot_head(hidden))
+        actor_h = self.actor_trunk(x)
+        move_dist = Categorical(logits=self.move_head(actor_h))
+        shoot_dist = Categorical(logits=self.shoot_head(actor_h))
 
         if action is None:
             move_act = move_dist.sample()
@@ -72,7 +77,7 @@ class ActorCritic(nn.Module):
 
         log_prob = move_dist.log_prob(move_act) + shoot_dist.log_prob(shoot_act)
         entropy = move_dist.entropy() + shoot_dist.entropy()
-        value = self.critic(hidden).squeeze(-1)
+        value = self.critic(self.critic_trunk(x)).squeeze(-1)
         return action, log_prob, entropy, value
 
 
@@ -81,16 +86,17 @@ def train():
     total_timesteps = 500_000
     rollout_steps = 512
     batch_size = 128
-    update_epochs = 3          # Reduced from 4 to prevent overfitting to a single room
-    learning_rate = 1.5e-4     # Halved from 3e-4 for smoother policy shifts
+    update_epochs = 4
+    learning_rate = 2.5e-4
     gamma = 0.99
     gae_lambda = 0.95
     clip_coef = 0.2
-    ent_coef = 0.05            # Increased from 0.03 to keep movement & shooting diverse
+    ent_coef = 0.005           # Reduced 10x (0.05 -> 0.005) so PG updates actually stick
     vf_coef = 0.5
     max_grad_norm = 0.5
     target_kl = 0.03           # Early-stop epochs if policy shifts too abruptly
     checkpoint_dir = "checkpoints"
+    env = IsaacCombatEnv(host="0.0.0.0", port=5555, max_steps=3000, max_no_progress=250)
     os.makedirs(checkpoint_dir, exist_ok=True)
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
@@ -124,6 +130,8 @@ def train():
     completed_returns = []
     completed_rooms = []
 
+    best_avg_return = -float("inf")
+    
     try:
         for update in range(1, num_updates + 1):
             # Linear learning rate annealing
@@ -204,7 +212,7 @@ def train():
                     pg_loss = torch.max(pg_loss1, pg_loss2).mean()
 
                     # Value loss
-                    v_loss = 0.5 * ((new_value - returns[mb_inds]) ** 2).mean()
+                    v_loss = nn.functional.smooth_l1_loss(new_value, returns[mb_inds])
 
                     # Entropy bonus
                     entropy_loss = entropy.mean()
@@ -230,11 +238,16 @@ def train():
                 f"Avg10 Return: {avg_ret:+6.2f} | Avg10 Rooms: {avg_rooms:.1f} | "
                 f"PG Loss: {pg_loss.item():.4f} | V Loss: {v_loss.item():.4f}"
             )
+            
 
             if update % 20 == 0:
                 ckpt_path = os.path.join(checkpoint_dir, f"ppo_isaac_step{global_step}.pt")
                 torch.save(agent.state_dict(), ckpt_path)
                 print(f"  [Saved Checkpoint] {ckpt_path}")
+            if len(completed_returns) >= 5 and avg_ret > best_avg_return:
+                best_avg_return = avg_ret
+                torch.save(agent.state_dict(), os.path.join(checkpoint_dir, "ppo_isaac_best.pt"))
+                print(f"  [New Best Model] Avg10 Return: {best_avg_return:+.2f}")
 
     except KeyboardInterrupt:
         print("\n[PPO] Training interrupted by user. Saving emergency checkpoint...")

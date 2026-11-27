@@ -39,11 +39,11 @@ local function connect_to_python()
     end
 end
 
--- 2. Serialize Game State
 -- Format:
--- tick|hp|max_hp|px|py|vx|vy|tl_x|tl_y|br_x|br_y|is_clear|room_type|item_count|enemies|projectiles|doors|pickups
+-- tick|hp|max_hp|px|py|vx|vy|tl_x|tl_y|br_x|br_y|is_clear|room_type|room_idx|item_count|obstacles|enemies|projectiles|doors|pickups
 local function serialize_state()
     local game = Game()
+    local level = game:GetLevel()
     local room = game:GetRoom()
     local player = Isaac.GetPlayer(0)
 
@@ -53,26 +53,41 @@ local function serialize_state()
     local max_hp = player:GetMaxHearts()
     local is_clear = room:IsClear() and 1 or 0
     local room_type = room:GetType()
+    local room_idx = level:GetCurrentRoomIndex()
     local item_count = player:GetCollectibleCount()
 
     local tl = room:GetTopLeftPos()
     local br = room:GetBottomRightPos()
 
-    -- Doors (Slots 0 to 7)
+    -- 1. 8-directional short-range collision feelers (36 units around player)
+    local dirs = {
+        {0, -36}, {0, 36}, {-36, 0}, {36, 0},
+        {-26, -26}, {26, -26}, {-26, 26}, {26, 26}
+    }
+    local obs_rays = {}
+    for _, d in ipairs(dirs) do
+        local check_pos = Vector(pos.X + d[1], pos.Y + d[2])
+        local col = room:GetGridCollisionAtPos(check_pos)
+        -- GridCollisionClass.COLLISION_NONE == 0
+        table.insert(obs_rays, col == 0 and "0" or "1")
+    end
+
+    -- 2. Doors (Slots 0 to 7) with TargetRoomIndex
     local doors = {}
     for slot = 0, 7 do
         local door = room:GetDoor(slot)
         if door ~= nil then
             local is_open = door:IsOpen() and 1 or 0
             local target_type = door.TargetRoomType
+            local target_idx = door.TargetRoomIndex
             table.insert(doors, string.format(
-                "%.1f,%.1f,%d,%d",
-                door.Position.X, door.Position.Y, is_open, target_type
+                "%.1f,%.1f,%d,%d,%d",
+                door.Position.X, door.Position.Y, is_open, target_type, target_idx
             ))
         end
     end
 
-    -- Enemies, Projectiles, and Free Pickups/Items
+    -- 3. Enemies, Projectiles, and Free Pickups/Items
     local enemies = {}
     local projectiles = {}
     local pickups = {}
@@ -100,9 +115,10 @@ local function serialize_state()
     end
 
     return string.format(
-        "%d|%d|%d|%.1f|%.1f|%.2f|%.2f|%.1f|%.1f|%.1f|%.1f|%d|%d|%d|%s|%s|%s|%s\n",
+        "%d|%d|%d|%.1f|%.1f|%.2f|%.2f|%.1f|%.1f|%.1f|%.1f|%d|%d|%d|%d|%s|%s|%s|%s|%s\n",
         tick_counter, hp, max_hp, pos.X, pos.Y, vel.X, vel.Y,
-        tl.X, tl.Y, br.X, br.Y, is_clear, room_type, item_count,
+        tl.X, tl.Y, br.X, br.Y, is_clear, room_type, room_idx, item_count,
+        table.concat(obs_rays, ","),
         table.concat(enemies, ";"),
         table.concat(projectiles, ";"),
         table.concat(doors, ";"),
