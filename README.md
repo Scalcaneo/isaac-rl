@@ -101,11 +101,11 @@ luamod isaac_rl_bridge
 
     [x] Stage 1 — IPC Bridge: Synchronous TCP socket bridge with MC_POST_UPDATE state serialization and MC_INPUT_ACTION dual-hook injection.
 
-    [ ] Stage 2a — Custom Gymnasium Environment: Player-relative 56-dim observation space and dense combat reward shaping (isaac_env.py).
+    [x] Stage 2a — Custom Gymnasium Environment: Player-relative 56-dim observation space and dense combat reward shaping (isaac_env.py).
 
-    [ ] Stage 2b — Single-Room Combat Agent: Auto-combat room teleport on reset + PPO baseline training.
+    [x] Stage 2b — Single-Room Combat Agent: Auto-combat room teleport on reset + PPO baseline training.
 
-    [ ] Stage 3 — Vectorized Multi-Instance Scaling: Running multiple concurrent Isaac instances on multi-core CPUs via SubprocVecEnv / port offsets.
+    [x] Stage 3 — Vectorized Multi-Instance Scaling: Running multiple concurrent Isaac instances on multi-core CPUs via SubprocVecEnv / port offsets.
 
     [ ] Stage 4 — Hierarchical Floor Navigation: High-level planner for procedural dungeon routing, resource management, and item selection paired with the low-level combat policy.
 

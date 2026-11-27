@@ -3,7 +3,8 @@ local socket = require("socket")
 
 -- Configuration
 local HOST = "127.0.0.1"
--- local PORT = 5555
+local BASE_PORT = 5555
+local MAX_INSTANCES = 8
 local FRAME_SKIP = 6  -- Agent makes a decision every 6 game ticks (10 Hz)
 
 -- State variables
@@ -21,11 +22,7 @@ local function reset_action()
     current_action.shoot_y = 0.0
 end
 
--- Control how many instances for learning parallel
-local BASE_PORT = 5555
-local MAX_INSTANCES = 8
-
--- 1. Connect to Python Server
+-- 1. Connect to first available Python worker port (5555..5562)
 local function connect_to_python()
     if tcp then tcp:close() end
     for offset = 0, MAX_INSTANCES - 1 do

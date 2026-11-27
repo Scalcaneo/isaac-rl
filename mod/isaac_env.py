@@ -124,7 +124,8 @@ class IsaacCombatEnv(gym.Env):
             self.conn, addr = self.server_sock.accept()
             self.conn.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
             self.stream = self.conn.makefile("r", encoding="utf-8")
-            print(f"[IsaacEnv] Connected to {addr}!")
+            self.server_sock.close()
+            print(f"[IsaacEnv] Connected to {addr} on port {self.port}!")
 
     def _read_state_packet(self):
         line = self.stream.readline()
@@ -469,7 +470,7 @@ class IsaacCombatEnv(gym.Env):
         self.prev_is_clear = state["is_clear"]
         self.prev_target_dist = curr_target_dist
 
-        return obs, float(reward), terminated, truncated, {}
+        return obs, float(reward), terminated, truncated, {"rooms_visited": len(self.visited_rooms)}
 
     def close(self):
         if self.conn:

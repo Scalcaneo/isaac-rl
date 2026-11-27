@@ -1,39 +1,17 @@
-# Core RL Concepts Implemented:
-#
-# Multi-Discrete Actor-Critic Network:
-#   * The observation is a 90-float vector, and your action is MultiDiscrete([9, 5]) 
-#   (movement and shooting are chosen simultaneously).
-#   * A shared MLP trunk (90 → 256 → 256 with Tanh activations and orthogonal weight initialization)
-#     extracts spatial features, then splits into:
-#       - Actor Movement Head: 9 logits → Categorical distribution over movement directions.
-#       - Actor Shooting Head: 5 logits → Categorical distribution over shooting directions.
-#       - Critic Head: 1 scalar output V(s) estimating the expected future discounted reward from the current state.
-#
-#   Because movement and shooting are sampled independently given state 's', the joint log-probability is simply log(pi(a_move, a_shoot | s)) = log(pi(a_move|mid s)) + log(pi(a_shoot|s)).
-#
-# Generalized Advantage Estimation (GAE):
-#   * Collecting a rollout of T = 512 steps (~34 seconds of game time), we compute temporal-difference residuals delta_t = r_t + gamma(V(s_(t+1))) - V(s_t) 
-#     and smooth them backward using lambda = 0.95 so actions taken seconds before clearing a room or picking up an item receive proper credit.
-# 
-# Clipped Surrogate Objective + Entropy Bonus:
-#   *PPO constrains policy updates within [1 - epsilon, 1 + epsilon]$ (epsilon = 0.2) so a lucky batch doesn't
-#    overwrite good dodging habits, while a small entropy bonus (0.015) keeps Isaac exploring different doors instead of prematurely
-#    collapsing onto a single movement direction.
-
 import os
 import time
-import math
+from collections import deque
 import numpy as np
 import torch
 import torch.nn as nn
 import torch.optim as optim
 from torch.distributions import Categorical
+from gymnasium.vector import AsyncVectorEnv
 
 from isaac_env import IsaacCombatEnv
 
 
-def layer_init(layer: nn.Linear, std: float = math.sqrt(2), bias_const: float = 0.0) -> nn.Linear:
-    """Orthogonal initialization stabilizes early RL policy gradients."""
+def layer_init(layer, std=np.sqrt(2), bias_const=0.0):
     nn.init.orthogonal_(layer.weight, std)
     nn.init.constant_(layer.bias, bias_const)
     return layer
@@ -42,7 +20,6 @@ def layer_init(layer: nn.Linear, std: float = math.sqrt(2), bias_const: float = 
 class ActorCritic(nn.Module):
     def __init__(self, obs_dim: int, move_dim: int, shoot_dim: int):
         super().__init__()
-        # Separate trunks so value-function spikes never overwrite policy weights
         self.actor_trunk = nn.Sequential(
             layer_init(nn.Linear(obs_dim, 256)),
             nn.Tanh(),
@@ -81,186 +58,192 @@ class ActorCritic(nn.Module):
         return action, log_prob, entropy, value
 
 
+def make_env(port: int):
+    def _init():
+        return IsaacCombatEnv(host="0.0.0.0", port=port, max_steps=3000, max_no_progress=450)
+    return _init
+
+
 def train():
-    # --- Hyperparameters ---
-    total_timesteps = 500_000
-    rollout_steps = 512
-    batch_size = 128
+    # --- Multi-Instance & PPO Hyperparameters ---
+    num_envs = 4            # Increase to 6 or 8 once verified
+    base_port = 5555
+    total_timesteps = 1_000_000
+    rollout_steps = 256     # 256 steps x 4 envs = 1,024 transitions per update
+    batch_size = num_envs * rollout_steps
+    minibatch_size = 256
     update_epochs = 4
-    learning_rate = 2.5e-4
     gamma = 0.99
     gae_lambda = 0.95
     clip_coef = 0.2
-    ent_coef = 0.005           # Reduced 10x (0.05 -> 0.005) so PG updates actually stick
+    ent_coef = 0.015
     vf_coef = 0.5
     max_grad_norm = 0.5
-    target_kl = 0.03           # Early-stop epochs if policy shifts too abruptly
+    learning_rate = 2.5e-4
+
     checkpoint_dir = "checkpoints"
-    env = IsaacCombatEnv(host="0.0.0.0", port=5555, max_steps=3000, max_no_progress=450)
     os.makedirs(checkpoint_dir, exist_ok=True)
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    print(f"[PPO] Training on device: {device}")
+    print(f"[PPO] Training on device: {device} with {num_envs} parallel instances")
 
-    env = IsaacCombatEnv(host="0.0.0.0", port=5555, max_steps=3000, max_no_progress=450)
-    obs_dim = env.observation_space.shape[0]
-    move_dim, shoot_dim = env.action_space.nvec
+    env_fns = [make_env(base_port + i) for i in range(num_envs)]
+    envs = AsyncVectorEnv(env_fns)
+
+    obs_dim = envs.single_observation_space.shape[0]
+    move_dim, shoot_dim = envs.single_action_space.nvec
 
     agent = ActorCritic(obs_dim, int(move_dim), int(shoot_dim)).to(device)
 
-    # Resume from best checkpoint if available
     resume_path = os.path.join(checkpoint_dir, "ppo_isaac_best.pt")
     if os.path.exists(resume_path):
         agent.load_state_dict(torch.load(resume_path, map_location=device))
         print(f"[PPO] Resumed weights from {resume_path}")
-        
+
     optimizer = optim.Adam(agent.parameters(), lr=learning_rate, eps=1e-5)
 
-    # Pre-allocate rollout buffers on GPU
-    obs_buf = torch.zeros((rollout_steps, obs_dim), dtype=torch.float32, device=device)
-    actions_buf = torch.zeros((rollout_steps, 2), dtype=torch.long, device=device)
-    logprobs_buf = torch.zeros(rollout_steps, dtype=torch.float32, device=device)
-    rewards_buf = torch.zeros(rollout_steps, dtype=torch.float32, device=device)
-    dones_buf = torch.zeros(rollout_steps, dtype=torch.float32, device=device)
-    values_buf = torch.zeros(rollout_steps, dtype=torch.float32, device=device)
+    # Vectorized rollout buffers: (rollout_steps, num_envs, ...)
+    obs_buf = torch.zeros((rollout_steps, num_envs, obs_dim), device=device)
+    actions_buf = torch.zeros((rollout_steps, num_envs, 2), dtype=torch.long, device=device)
+    logprobs_buf = torch.zeros((rollout_steps, num_envs), device=device)
+    rewards_buf = torch.zeros((rollout_steps, num_envs), device=device)
+    dones_buf = torch.zeros((rollout_steps, num_envs), device=device)
+    values_buf = torch.zeros((rollout_steps, num_envs), device=device)
 
     global_step = 0
-    num_updates = total_timesteps // rollout_steps
+    num_updates = total_timesteps // batch_size
+
+    obs_np, _ = envs.reset()
+    next_obs = torch.tensor(obs_np, dtype=torch.float32, device=device)
+    next_done = torch.zeros(num_envs, dtype=torch.float32, device=device)
+
+    ep_returns = np.zeros(num_envs, dtype=np.float32)
+    ep_lengths = np.zeros(num_envs, dtype=np.int32)
+    completed_returns = deque(maxlen=20)
+    completed_rooms = deque(maxlen=20)
+    best_avg_return = -float("inf")
+
     start_time = time.time()
 
-    next_obs_np, _ = env.reset()
-    next_obs = torch.tensor(next_obs_np, dtype=torch.float32, device=device)
-    next_done = torch.tensor(0.0, dtype=torch.float32, device=device)
-
-    ep_return = 0.0
-    ep_len = 0
-    completed_returns = []
-    completed_rooms = []
-
-    best_avg_return = -float("inf")
-    
     try:
         for update in range(1, num_updates + 1):
-            # Linear learning rate annealing
             frac = 1.0 - (update - 1.0) / num_updates
             optimizer.param_groups[0]["lr"] = frac * learning_rate
 
-            # 1. Collect rollout_steps of experience from Isaac
+            # 1. Collect parallel rollouts across all instances
             for step in range(rollout_steps):
-                global_step += 1
+                global_step += num_envs
                 obs_buf[step] = next_obs
                 dones_buf[step] = next_done
 
                 with torch.no_grad():
-                    action, logprob, _, value = agent.get_action_and_value(next_obs.unsqueeze(0))
+                    action, logprob, _, value = agent.get_action_and_value(next_obs)
+                    values_buf[step] = value
 
-                actions_buf[step] = action.squeeze(0)
-                logprobs_buf[step] = logprob.squeeze(0)
-                values_buf[step] = value.squeeze(0)
+                actions_buf[step] = action
+                logprobs_buf[step] = logprob
 
-                next_obs_np, reward, terminated, truncated, _ = env.step(action.squeeze(0).cpu().numpy())
-                done = terminated or truncated
+                next_obs_np, rewards, terminateds, truncateds, infos = envs.step(action.cpu().numpy())
+                rewards_buf[step] = torch.tensor(rewards, dtype=torch.float32, device=device)
 
-                rewards_buf[step] = reward
-                ep_return += reward
-                ep_len += 1
+                ep_returns += rewards
+                ep_lengths += 1
 
-                if done:
-                    rooms_found = len(env.visited_rooms)
-                    completed_returns.append(ep_return)
-                    completed_rooms.append(rooms_found)
-                    print(
-                        f"  [Episode Done] Step {global_step:6d} | Return: {ep_return:+6.2f} | "
-                        f"Length: {ep_len:4d} | Rooms Visited: {rooms_found}"
-                    )
-                    ep_return = 0.0
-                    ep_len = 0
-                    next_obs_np, _ = env.reset()
+                for i in range(num_envs):
+                    if terminateds[i] or truncateds[i]:
+                        # Extract rooms_visited from final_info (Gymnasium vector API) or info
+                        rooms = 1
+                        if "final_info" in infos and infos["final_info"][i] is not None:
+                            rooms = infos["final_info"][i].get("rooms_visited", 1)
+                        elif "rooms_visited" in infos:
+                            rooms = int(infos["rooms_visited"][i])
+
+                        completed_returns.append(float(ep_returns[i]))
+                        completed_rooms.append(rooms)
+                        print(
+                            f"  [Env {i} Done] Step {global_step:7d} | Return: {ep_returns[i]:+6.2f} | "
+                            f"Length: {ep_lengths[i]:4d} | Rooms: {rooms}"
+                        )
+                        ep_returns[i] = 0.0
+                        ep_lengths[i] = 0
 
                 next_obs = torch.tensor(next_obs_np, dtype=torch.float32, device=device)
-                next_done = torch.tensor(float(terminated), dtype=torch.float32, device=device)
+                next_done = torch.tensor(terminateds.astype(np.float32), dtype=torch.float32, device=device)
 
-            # 2. Compute Generalized Advantage Estimation (GAE)
+            # 2. Vectorized Generalized Advantage Estimation (GAE)
             with torch.no_grad():
-                next_value = agent.get_value(next_obs.unsqueeze(0)).squeeze(0)
-                advantages = torch.zeros_like(rewards_buf)
-                last_gae = 0.0
+                next_value = agent.get_value(next_obs)
+                advantages = torch.zeros_like(rewards_buf, device=device)
+                lastgaelam = torch.zeros(num_envs, device=device)
                 for t in reversed(range(rollout_steps)):
                     if t == rollout_steps - 1:
-                        next_non_terminal = 1.0 - next_done
-                        next_val = next_value
+                        nextnonterminal = 1.0 - next_done
+                        nextvalues = next_value
                     else:
-                        next_non_terminal = 1.0 - dones_buf[t + 1]
-                        next_val = values_buf[t + 1]
-                    delta = rewards_buf[t] + gamma * next_val * next_non_terminal - values_buf[t]
-                    last_gae = delta + gamma * gae_lambda * next_non_terminal * last_gae
-                    advantages[t] = last_gae
+                        nextnonterminal = 1.0 - dones_buf[t + 1]
+                        nextvalues = values_buf[t + 1]
+                    delta = rewards_buf[t] + gamma * nextvalues * nextnonterminal - values_buf[t]
+                    advantages[t] = lastgaelam = delta + gamma * gae_lambda * nextnonterminal * lastgaelam
                 returns = advantages + values_buf
 
-            # 3. Optimize Policy & Value networks over mini-batches
-            b_inds = np.arange(rollout_steps)
+            # 3. Flatten (rollout_steps, num_envs) -> (batch_size,) and run PPO update
+            b_obs = obs_buf.reshape((-1, obs_dim))
+            b_logprobs = logprobs_buf.reshape(-1)
+            b_actions = actions_buf.reshape((-1, 2))
+            b_advantages = advantages.reshape(-1)
+            b_returns = returns.reshape(-1)
+
+            b_inds = np.arange(batch_size)
             for _ in range(update_epochs):
                 np.random.shuffle(b_inds)
-                for start in range(0, rollout_steps, batch_size):
-                    mb_inds = b_inds[start : start + batch_size]
-
-                    _, new_logprob, entropy, new_value = agent.get_action_and_value(
-                        obs_buf[mb_inds], actions_buf[mb_inds]
+                for start in range(0, batch_size, minibatch_size):
+                    mb_inds = b_inds[start : start + minibatch_size]
+                    _, newlogprob, entropy, newvalue = agent.get_action_and_value(
+                        b_obs[mb_inds], b_actions[mb_inds]
                     )
-                    log_ratio = new_logprob - logprobs_buf[mb_inds]
-                    ratio = log_ratio.exp()
+                    logratio = newlogprob - b_logprobs[mb_inds]
+                    ratio = logratio.exp()
 
-                    mb_adv = advantages[mb_inds]
-                    mb_adv = (mb_adv - mb_adv.mean()) / (mb_adv.std() + 1e-8)
+                    mb_advantages = b_advantages[mb_inds]
+                    mb_advantages = (mb_advantages - mb_advantages.mean()) / (mb_advantages.std() + 1e-8)
 
-                    # Clipped surrogate policy loss
-                    pg_loss1 = -mb_adv * ratio
-                    pg_loss2 = -mb_adv * torch.clamp(ratio, 1.0 - clip_coef, 1.0 + clip_coef)
+                    pg_loss1 = -mb_advantages * ratio
+                    pg_loss2 = -mb_advantages * torch.clamp(ratio, 1 - clip_coef, 1 + clip_coef)
                     pg_loss = torch.max(pg_loss1, pg_loss2).mean()
 
-                    # Value loss
-                    v_loss = nn.functional.smooth_l1_loss(new_value, returns[mb_inds])
-
-                    # Entropy bonus
+                    v_loss = nn.functional.smooth_l1_loss(newvalue, b_returns[mb_inds])
                     entropy_loss = entropy.mean()
-
-                    loss = pg_loss - ent_coef * entropy_loss + vf_coef * v_loss
+                    loss = pg_loss - ent_coef * entropy_loss + v_coef * v_loss
 
                     optimizer.zero_grad()
                     loss.backward()
                     nn.utils.clip_grad_norm_(agent.parameters(), max_grad_norm)
                     optimizer.step()
-                # Stop updating early if KL divergence exceeds target_kl
-                with torch.no_grad():
-                    approx_kl = ((ratio - 1.0) - log_ratio).mean().item()
-                if approx_kl > target_kl:
-                    break
 
-            # 4. Logging & Checkpointing
-            fps = int(global_step / (time.time() - start_time))
-            avg_ret = np.mean(completed_returns[-10:]) if completed_returns else ep_return
-            avg_rooms = np.mean(completed_rooms[-10:]) if completed_rooms else len(env.visited_rooms)
+            fps = int(global_step / max(time.time() - start_time, 1e-5))
+            avg_ret = np.mean(completed_returns) if completed_returns else 0.0
+            avg_rooms = np.mean(completed_rooms) if completed_rooms else 0.0
             print(
-                f"Update {update:4d}/{num_updates} | Step {global_step:6d} | FPS: {fps:3d} | "
-                f"Avg10 Return: {avg_ret:+6.2f} | Avg10 Rooms: {avg_rooms:.1f} | "
-                f"PG Loss: {pg_loss.item():.4f} | V Loss: {v_loss.item():.4f}"
+                f"Update {update:4d}/{num_updates} | Step {global_step:7d} | FPS: {fps:3d} | "
+                f"Avg20 Return: {avg_ret:+6.2f} | Avg20 Rooms: {avg_rooms:3.1f} | "
+                f"PG Loss: {pg_loss.item():+.4f} | V Loss: {v_loss.item():.4f}"
             )
-            
+
+            if len(completed_returns) >= 10 and avg_ret > best_avg_return:
+                best_avg_return = avg_ret
+                torch.save(agent.state_dict(), os.path.join(checkpoint_dir, "ppo_isaac_best.pt"))
+                print(f"  [New Best Model] Avg20 Return: {best_avg_return:+.2f}")
 
             if update % 20 == 0:
                 ckpt_path = os.path.join(checkpoint_dir, f"ppo_isaac_step{global_step}.pt")
                 torch.save(agent.state_dict(), ckpt_path)
                 print(f"  [Saved Checkpoint] {ckpt_path}")
-            if len(completed_returns) >= 5 and avg_ret > best_avg_return:
-                best_avg_return = avg_ret
-                torch.save(agent.state_dict(), os.path.join(checkpoint_dir, "ppo_isaac_best.pt"))
-                print(f"  [New Best Model] Avg10 Return: {best_avg_return:+.2f}")
 
     except KeyboardInterrupt:
         print("\n[PPO] Training interrupted by user. Saving emergency checkpoint...")
         torch.save(agent.state_dict(), os.path.join(checkpoint_dir, "ppo_isaac_interrupted.pt"))
     finally:
-        env.close()
+        envs.close()
 
 
 if __name__ == "__main__":
