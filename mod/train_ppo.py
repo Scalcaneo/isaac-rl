@@ -59,19 +59,19 @@ class ActorCritic(nn.Module):
 
 
 def make_env(port: int):
-    def _init():
-        return IsaacCombatEnv(host="0.0.0.0", port=port, max_steps=3000, max_no_progress=450)
-    return _init
+    def _thunk():
+        return IsaacCombatEnv(port=port)
+    return _thunk
 
 
 def train():
     # --- Multi-Instance & PPO Hyperparameters ---
-    num_envs = 4            # Increase to 6 or 8 once verified
+    num_envs = 8            # Ports 5555..5562 (use 14 for overnight runs on 9950X3D)
     base_port = 5555
-    total_timesteps = 1_000_000
-    rollout_steps = 256     # 256 steps x 4 envs = 1,024 transitions per update
+    total_timesteps = 3_000_000
+    rollout_steps = 512     # 512 steps x 8 envs = 4,096 transitions per update
     batch_size = num_envs * rollout_steps
-    minibatch_size = 256
+    minibatch_size = 512
     update_epochs = 4
     gamma = 0.99
     gae_lambda = 0.95
@@ -95,7 +95,7 @@ def train():
 
     agent = ActorCritic(obs_dim, int(move_dim), int(shoot_dim)).to(device)
 
-    resume_path = os.path.join(checkpoint_dir, "ppo_isaac_best.pt")
+    resume_path = os.path.join(checkpoint_dir, "ppo_isaac_v2_best.pt")
     if os.path.exists(resume_path):
         agent.load_state_dict(torch.load(resume_path, map_location=device))
         print(f"[PPO] Resumed weights from {resume_path}")
@@ -151,7 +151,6 @@ def train():
 
                 for i in range(num_envs):
                     if terminateds[i] or truncateds[i]:
-                        # Extract rooms_visited from final_info (Gymnasium vector API) or info
                         rooms = 1
                         if "final_info" in infos and infos["final_info"][i] is not None:
                             rooms = infos["final_info"][i].get("rooms_visited", 1)
@@ -231,17 +230,17 @@ def train():
 
             if len(completed_returns) >= 10 and avg_ret > best_avg_return:
                 best_avg_return = avg_ret
-                torch.save(agent.state_dict(), os.path.join(checkpoint_dir, "ppo_isaac_best.pt"))
+                torch.save(agent.state_dict(), os.path.join(checkpoint_dir, "ppo_isaac_v2_best.pt"))
                 print(f"  [New Best Model] Avg20 Return: {best_avg_return:+.2f}")
 
             if update % 20 == 0:
-                ckpt_path = os.path.join(checkpoint_dir, f"ppo_isaac_step{global_step}.pt")
+                ckpt_path = os.path.join(checkpoint_dir, f"ppo_isaac_v2_step{global_step}.pt")
                 torch.save(agent.state_dict(), ckpt_path)
                 print(f"  [Saved Checkpoint] {ckpt_path}")
 
     except KeyboardInterrupt:
         print("\n[PPO] Training interrupted by user. Saving emergency checkpoint...")
-        torch.save(agent.state_dict(), os.path.join(checkpoint_dir, "ppo_isaac_interrupted.pt"))
+        torch.save(agent.state_dict(), os.path.join(checkpoint_dir, "ppo_isaac_v2_interrupted.pt"))
     finally:
         envs.close()
 

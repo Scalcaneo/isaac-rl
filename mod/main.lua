@@ -4,7 +4,7 @@ local socket = require("socket")
 -- Configuration
 local HOST = "127.0.0.1"
 local BASE_PORT = 5555
-local MAX_INSTANCES = 8
+local MAX_INSTANCES = 16
 local FRAME_SKIP = 6  -- Agent makes a decision every 6 game ticks (10 Hz)
 
 -- State variables
@@ -15,6 +15,12 @@ local restart_retry_ticks = 0
 local current_action = { move_x = 0.0, move_y = 0.0, shoot_x = 0.0, shoot_y = 0.0 }
 local tick_counter = 0
 
+-- 8-direction grid collision sensors (1 tile = 40 units, 2 tiles = 80 units)
+local DIRS_8 = {
+    Vector(1, 0), Vector(0.707, 0.707), Vector(0, 1), Vector(-0.707, 0.707),
+    Vector(-1, 0), Vector(-0.707, -0.707), Vector(0, -1), Vector(0.707, -0.707)
+}
+
 local function reset_action()
     current_action.move_x = 0.0
     current_action.move_y = 0.0
@@ -22,7 +28,7 @@ local function reset_action()
     current_action.shoot_y = 0.0
 end
 
--- 1. Connect to first available Python worker port (5555..5562)
+-- 1. Connect to first available Python worker port (5555..5570)
 local function connect_to_python()
     if tcp then tcp:close() end
     for offset = 0, MAX_INSTANCES - 1 do
@@ -46,14 +52,25 @@ local function connect_to_python()
     connected = false
 end
 
+-- 2. 16-float wall/pit/rock sensor array (8 directions x 2 radii)
+local function get_wall_sensors(room, pos)
+    local sensors = {}
+    for _, dir in ipairs(DIRS_8) do
+        for _, dist in ipairs({40.0, 80.0}) do
+            local col = room:GetGridCollisionAtPos(pos + dir * dist)
+            table.insert(sensors, (col ~= GridCollisionClass.COLLISION_NONE) and "1.0" or "0.0")
+        end
+    end
+    return sensors
+end
+
 -- Format:
--- tick|hp|max_hp|px|py|vx|vy|tl_x|tl_y|br_x|br_y|is_clear|room_type|room_idx|item_count|obstacles|enemies|projectiles|doors|pickups
+-- tick|hp|max_hp|px|py|vx|vy|tl_x|tl_y|br_x|br_y|is_clear|room_type|room_idx|item_count|collides_grid|wall_sensors|enemies|projectiles|doors|pickups
 local function serialize_state()
     local game = Game()
     local level = game:GetLevel()
     local room = game:GetRoom()
     local player = Isaac.GetPlayer(0)
-
     local pos = player.Position
     local vel = player.Velocity
     local hp = player:GetHearts() + player:GetSoulHearts()
@@ -62,45 +79,33 @@ local function serialize_state()
     local room_type = room:GetType()
     local room_idx = level:GetCurrentRoomIndex()
     local item_count = player:GetCollectibleCount()
+    local collides_grid = player:CollidesWithGrid() and 1 or 0
 
     local tl = room:GetTopLeftPos()
     local br = room:GetBottomRightPos()
 
-    -- 1. 8-directional short-range collision feelers (36 units around player)
-    local dirs = {
-        {0, -36}, {0, 36}, {-36, 0}, {36, 0},
-        {-26, -26}, {26, -26}, {-26, 26}, {26, 26}
-    }
-    local obs_rays = {}
-    for _, d in ipairs(dirs) do
-        local check_pos = Vector(pos.X + d[1], pos.Y + d[2])
-        local col = room:GetGridCollisionAtPos(check_pos)
-        -- GridCollisionClass.COLLISION_NONE == 0
-        table.insert(obs_rays, col == 0 and "0" or "1")
-    end
+    local wall_sensors = get_wall_sensors(room, pos)
 
-    -- 2. Doors (Slots 0 to 7) with TargetRoomIndex
+    -- Doors (needed for Python's live floor-graph BFS frontier compass)
     local doors = {}
-    for slot = 0, 7 do
+    for slot = 0, DoorSlot.NUM_DOOR_SLOTS - 1 do
         local door = room:GetDoor(slot)
         if door ~= nil then
             local is_open = door:IsOpen() and 1 or 0
-            local target_type = door.TargetRoomType
-            local target_idx = door.TargetRoomIndex
             table.insert(doors, string.format(
                 "%.1f,%.1f,%d,%d,%d",
-                door.Position.X, door.Position.Y, is_open, target_type, target_idx
+                door.Position.X, door.Position.Y, is_open, door.TargetRoomType, door.TargetRoomIndex
             ))
         end
     end
 
-    -- 3. Enemies, Projectiles, and Free Pickups/Items
+    -- Enemies, Projectiles, and Free Pickups/Items
     local enemies = {}
     local projectiles = {}
     local pickups = {}
 
     for _, entity in ipairs(Isaac.GetRoomEntities()) do
-        if entity:IsActiveEnemy(false) and entity:IsVulnerableEnemy() then
+        if entity:IsActiveEnemy(false) and entity:IsVulnerableEnemy() and not entity:IsDead() then
             table.insert(enemies, string.format(
                 "%.1f,%.1f,%.2f,%.2f,%.1f",
                 entity.Position.X, entity.Position.Y, entity.Velocity.X, entity.Velocity.Y, entity.HitPoints
@@ -122,10 +127,10 @@ local function serialize_state()
     end
 
     return string.format(
-        "%d|%d|%d|%.1f|%.1f|%.2f|%.2f|%.1f|%.1f|%.1f|%.1f|%d|%d|%d|%d|%s|%s|%s|%s|%s\n",
+        "%d|%d|%d|%.1f|%.1f|%.2f|%.2f|%.1f|%.1f|%.1f|%.1f|%d|%d|%d|%d|%d|%s|%s|%s|%s|%s\n",
         tick_counter, hp, max_hp, pos.X, pos.Y, vel.X, vel.Y,
-        tl.X, tl.Y, br.X, br.Y, is_clear, room_type, room_idx, item_count,
-        table.concat(obs_rays, ","),
+        tl.X, tl.Y, br.X, br.Y, is_clear, room_type, room_idx, item_count, collides_grid,
+        table.concat(wall_sensors, ","),
         table.concat(enemies, ";"),
         table.concat(projectiles, ";"),
         table.concat(doors, ";"),
@@ -154,9 +159,14 @@ end
 
 -- 5. Main Simulation Tick
 function IsaacRL:on_update()
+    -- Prevent desyncs during Boss VS splash screens, room transitions, or pause menus
+    if Game():IsPaused() then
+        return
+    end
+
     tick_counter = tick_counter + 1
 
-    -- Retry restart every 15 ticks if engine ignored it during a room transition
+    -- Retry restart every 15 ticks if engine ignored it during a transition
     if waiting_for_restart then
         restart_retry_ticks = restart_retry_ticks + 1
         if restart_retry_ticks >= 15 then
@@ -176,10 +186,11 @@ function IsaacRL:on_update()
     end
 
     local ok, payload = pcall(serialize_state)
-    if not ok then
+    if not ok or not payload then
         Isaac.ConsoleOutput("[IsaacRL] Serialize error: " .. tostring(payload) .. "\n")
         return
     end
+
     local bytes, err = tcp:send(payload)
     if not bytes then
         connected = false
