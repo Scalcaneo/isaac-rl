@@ -2,16 +2,29 @@ param(
     [int]$Envs = 8,
     [int]$Steps = 4000000,
     [int]$BasePort = 5555,
-    [string]$StartKey = "{ENTER}",
+    [byte]$StartKeyVk = 0x0D, # 0x0D = Enter, 0x20 = Spacebar
     [switch]$Fresh
 )
 
-Add-Type -AssemblyName System.WindowsForms
 Add-Type @"
 using System;
 using System.Runtime.InteropServices;
-public class Win32 {
-    [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr hWnd);
+using System.Threading;
+
+public class NativeInput {
+    [DllImport("user32.dll")]
+    public static extern bool SetForegroundWindow(IntPtr hWnd);
+
+    [DllImport("user32.dll")]
+    private static extern void keybd_event(byte bVk, byte bScan, uint dwFlags, UIntPtr dwExtraInfo);
+
+    private const uint KEYEVENTF_KEYUP = 0x0002;
+
+    public static void TapKey(byte vk, int holdMs = 60) {
+        keybd_event(vk, 0, 0, UIntPtr.Zero);
+        Thread.Sleep(holdMs);
+        keybd_event(vk, 0, KEYEVENTF_KEYUP, UIntPtr.Zero);
+    }
 }
 "@
 
@@ -36,13 +49,14 @@ function Send-MenuSequence([System.Diagnostics.Process]$Proc) {
     # Give the intro animation time to reach the Press Start screen
     Start-Sleep -Milliseconds 2000
 
-    $Keys = @($StartKey, $StartKey, "{RIGHT}", "{RIGHT}", "{ENTER}", "{ENTER}")
-    foreach ($k in $Keys) {
+    # Start twice -> Right twice -> Enter twice
+    [byte[]]$Keys = @($StartKeyVk, $StartKeyVk, 0x27, 0x27, 0x0D, 0x0D)
+    foreach ($vk in $Keys) {
         $Proc.Refresh()
         if ($Proc.HasExited -or $Proc.MainWindowHandle -eq [IntPtr]::Zero) { return }
-        [Win32]::SetForegroundWindow($Proc.MainWindowHandle) | Out-Null
+        [NativeInput]::SetForegroundWindow($Proc.MainWindowHandle) | Out-Null
         Start-Sleep -Milliseconds 120
-        [System.Windows.Forms.SendKeys]::SendWait($k)
+        [NativeInput]::TapKey($vk, 60)
         Start-Sleep -Milliseconds 350
     }
 }
