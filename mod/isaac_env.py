@@ -85,7 +85,7 @@ class IsaacCombatEnv(gym.Env):
         self.clear_room_steps = 0
         self.pickup_chase_steps = 0
 
-        self.room_dmg_reward_earned = 0.0
+        self.room_dmg_reward_by_idx = {}
         self.room_dmg_taken = 0.0
 
         self.action_space = spaces.MultiDiscrete([len(self.MOVE_MAP), len(self.SHOOT_MAP)])
@@ -411,7 +411,7 @@ class IsaacCombatEnv(gym.Env):
         self.no_progress_steps = 0.0
         self.clear_room_steps = 0
         self.pickup_chase_steps = 0
-        self.room_dmg_reward_earned = 0.0
+        self.room_dmg_reward_by_idx = {}
         self.room_dmg_taken = 0.0
 
         self.prev_hp = state["hp"]
@@ -455,12 +455,11 @@ class IsaacCombatEnv(gym.Env):
         made_progress = False
         is_boss_room = state["room_type"] in (5, 6)
 
-        # 1. Room transition & discovery reward
+       # 1. Room transition & discovery reward
         curr_room = state["room_idx"]
         if curr_room != self.prev_room_idx:
             self.clear_room_steps = 0
             self.pickup_chase_steps = 0
-            self.room_dmg_reward_earned = 0.0
             self.room_dmg_taken = 0.0
             if curr_room not in self.visited_rooms:
                 self.visited_rooms.add(curr_room)
@@ -470,19 +469,25 @@ class IsaacCombatEnv(gym.Env):
             self.prev_total_enemy_hp = sum(e[4] for e in state["enemies"])
             self.prev_target_dist = None
 
+            # Cancel doorway sprint momentum when entering an active combat room
+            if not state["is_clear"] and len(state["enemies"]) > 0:
+                self._send_command("0.0,0.0,0.0,0.0")
+                state = self._read_state_packet()
+
         self._update_floor_graph(state)
 
-        # 2. Combat damage dealt (capped per room to prevent infinite spawner/Globin farming)
+        # 2. Combat damage dealt (capped per room_idx across the entire floor so door-toggling cannot reset it)
         curr_enemy_hp = sum(e[4] for e in state["enemies"])
         max_room_dmg_reward = 12.0 if is_boss_room else 4.5
+        earned_in_room = self.room_dmg_reward_by_idx.get(curr_room, 0.0)
         if curr_enemy_hp < self.prev_total_enemy_hp:
             dmg_dealt = self.prev_total_enemy_hp - curr_enemy_hp
             raw_dmg_rew = min(dmg_dealt * 0.08, 2.5)
-            allowed_rew = max(0.0, max_room_dmg_reward - self.room_dmg_reward_earned)
+            allowed_rew = max(0.0, max_room_dmg_reward - earned_in_room)
             actual_dmg_rew = min(raw_dmg_rew, allowed_rew)
             if actual_dmg_rew > 0.0:
                 reward += actual_dmg_rew
-                self.room_dmg_reward_earned += actual_dmg_rew
+                self.room_dmg_reward_by_idx[curr_room] = earned_in_room + actual_dmg_rew
                 made_progress = True
         self.prev_total_enemy_hp = curr_enemy_hp
 

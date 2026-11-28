@@ -2,31 +2,9 @@ param(
     [int]$Envs = 8,
     [int]$Steps = 4000000,
     [int]$BasePort = 5555,
-    [byte]$StartKeyVk = 0x0D, # 0x0D = Enter, 0x20 = Spacebar
+    [byte]$StartKeyVk = 0x0D, # 0x0D = Enter (scan 0x1C), 0x20 = Spacebar (scan 0x39)
     [switch]$Fresh
 )
-
-Add-Type @"
-using System;
-using System.Runtime.InteropServices;
-using System.Threading;
-
-public class NativeInput {
-    [DllImport("user32.dll")]
-    public static extern bool SetForegroundWindow(IntPtr hWnd);
-
-    [DllImport("user32.dll")]
-    private static extern void keybd_event(byte bVk, byte bScan, uint dwFlags, UIntPtr dwExtraInfo);
-
-    private const uint KEYEVENTF_KEYUP = 0x0002;
-
-    public static void TapKey(byte vk, int holdMs = 60) {
-        keybd_event(vk, 0, 0, UIntPtr.Zero);
-        Thread.Sleep(holdMs);
-        keybd_event(vk, 0, KEYEVENTF_KEYUP, UIntPtr.Zero);
-    }
-}
-"@
 
 $GameDir = "C:\Program Files (x86)\Steam\steamapps\common\The Binding of Isaac Rebirth"
 $ExePath = Join-Path $GameDir "isaac-ng.exe"
@@ -37,56 +15,185 @@ if (-not (Test-Path $AppIdFile)) {
     "250900" | Out-File -FilePath $AppIdFile -Encoding ascii -NoNewline
 }
 
-function Send-MenuSequence([System.Diagnostics.Process]$Proc) {
-    # Wait up to 8 seconds for the game window handle to initialize
-    for ($attempt = 0; $attempt -lt 16; $attempt++) {
-        $Proc.Refresh()
-        if ($Proc.HasExited) { return }
-        if ($Proc.MainWindowHandle -ne [IntPtr]::Zero) { break }
-        Start-Sleep -Milliseconds 500
+$LauncherScript = {
+    param($GameDir, $ExePath, $ModDir, $Envs, $BasePort, $StartKeyVk)
+
+    Add-Type @"
+using System;
+using System.Runtime.InteropServices;
+using System.Threading;
+
+public class NativeInput {
+    public delegate bool EnumWindowsProc(IntPtr hWnd, IntPtr lParam);
+
+    [DllImport("user32.dll")] public static extern bool EnumWindows(EnumWindowsProc lpEnumFunc, IntPtr lParam);
+    [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr hWnd);
+    [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint lpdwProcessId);
+    [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
+    [DllImport("kernel32.dll")] public static extern uint GetCurrentThreadId();
+    [DllImport("user32.dll")] public static extern bool AttachThreadInput(uint idAttach, uint idAttachTo, bool fAttach);
+    [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr hWnd);
+    [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
+    [DllImport("user32.dll")] public static extern uint MapVirtualKey(uint uCode, uint uMapType);
+    [DllImport("user32.dll", SetLastError = true)]
+    private static extern uint SendInput(uint nInputs, INPUT[] pInputs, int cbSize);
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct INPUT {
+        public uint type;
+        public InputUnion U;
     }
 
-    # Give the intro animation time to reach the Press Start screen
-    Start-Sleep -Milliseconds 2000
+    // 40-byte union required on 64-bit Windows for SendInput
+    [StructLayout(LayoutKind.Explicit)]
+    private struct InputUnion {
+        [FieldOffset(0)] public MOUSEINPUT mi;
+        [FieldOffset(0)] public KEYBDINPUT ki;
+    }
 
-    # Start twice -> Right twice -> Enter twice
-    [byte[]]$Keys = @($StartKeyVk, $StartKeyVk, 0x27, 0x27, 0x0D, 0x0D)
-    foreach ($vk in $Keys) {
-        $Proc.Refresh()
-        if ($Proc.HasExited -or $Proc.MainWindowHandle -eq [IntPtr]::Zero) { return }
-        [NativeInput]::SetForegroundWindow($Proc.MainWindowHandle) | Out-Null
+    [StructLayout(LayoutKind.Sequential)]
+    private struct MOUSEINPUT {
+        public int dx;
+        public int dy;
+        public uint mouseData;
+        public uint dwFlags;
+        public uint time;
+        public IntPtr dwExtraInfo;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct KEYBDINPUT {
+        public ushort wVk;
+        public ushort wScan;
+        public uint dwFlags;
+        public uint time;
+        public IntPtr dwExtraInfo;
+    }
+
+    private const uint INPUT_KEYBOARD        = 1;
+    private const uint KEYEVENTF_EXTENDEDKEY = 0x0001;
+    private const uint KEYEVENTF_KEYUP       = 0x0002;
+    private const uint KEYEVENTF_SCANCODE    = 0x0008;
+    private const int  SW_RESTORE            = 9;
+
+    public static IntPtr FindWindowByPid(uint targetPid) {
+        IntPtr found = IntPtr.Zero;
+        EnumWindows((hWnd, lParam) => {
+            if (!IsWindowVisible(hWnd)) return true;
+            uint pid;
+            GetWindowThreadProcessId(hWnd, out pid);
+            if (pid == targetPid) {
+                found = hWnd;
+                return false;
+            }
+            return true;
+        }, IntPtr.Zero);
+        return found;
+    }
+
+    public static void FocusWindow(IntPtr hWnd) {
+        if (hWnd == IntPtr.Zero) return;
+        IntPtr fg = GetForegroundWindow();
+        uint dummy;
+        uint fgThread = GetWindowThreadProcessId(fg, out dummy);
+        uint curThread = GetCurrentThreadId();
+
+        if (fgThread != curThread) {
+            AttachThreadInput(curThread, fgThread, true);
+        }
+        ShowWindow(hWnd, SW_RESTORE);
+        SetForegroundWindow(hWnd);
+        if (fgThread != curThread) {
+            AttachThreadInput(curThread, fgThread, false);
+        }
+    }
+
+    public static void TapScanCode(ushort scanCode, bool extended, int holdMs = 100) {
+        uint flags = KEYEVENTF_SCANCODE | (extended ? KEYEVENTF_EXTENDEDKEY : 0u);
+        int size = Marshal.SizeOf(typeof(INPUT));
+
+        INPUT[] down = new INPUT[1];
+        down[0].type = INPUT_KEYBOARD;
+        down[0].U.ki.wVk = 0;
+        down[0].U.ki.wScan = scanCode;
+        down[0].U.ki.dwFlags = flags;
+
+        INPUT[] up = new INPUT[1];
+        up[0].type = INPUT_KEYBOARD;
+        up[0].U.ki.wVk = 0;
+        up[0].U.ki.wScan = scanCode;
+        up[0].U.ki.dwFlags = flags | KEYEVENTF_KEYUP;
+
+        SendInput(1, down, size);
+        Thread.Sleep(holdMs);
+        SendInput(1, up, size);
+    }
+}
+"@
+
+    [ushort]$StartScan = if ($StartKeyVk -eq 0x20) { 0x39 } else { 0x1C }
+
+    function Send-ScanKey([System.Diagnostics.Process]$Proc, [ushort]$Scan, [bool]$Extended, [int]$WaitAfterMs = 500) {
+        if ($Proc.HasExited) { return $false }
+
+        $hWnd = [IntPtr]::Zero
+        for ($retry = 0; $retry -lt 10; $retry++) {
+            $hWnd = [NativeInput]::FindWindowByPid([uint32]$Proc.Id)
+            if ($hWnd -ne [IntPtr]::Zero) { break }
+            Start-Sleep -Milliseconds 150
+        }
+        if ($hWnd -eq [IntPtr]::Zero) { return $false }
+
+        [NativeInput]::FocusWindow($hWnd)
         Start-Sleep -Milliseconds 120
-        [NativeInput]::TapKey($vk, 60)
-        Start-Sleep -Milliseconds 350
+        [NativeInput]::TapScanCode($Scan, $Extended, 100)
+        Start-Sleep -Milliseconds $WaitAfterMs
+        return $true
     }
-}
 
-function Start-IsaacInstance([int]$Index, [int]$Port) {
-    $env:ISAAC_RL_PORT = "$Port"
-    Set-Content -Path (Join-Path $ModDir "port.txt") -Value "$Port" -NoNewline
-    Write-Host "[Launcher] Spawning Isaac instance $($Index + 1)/$Envs on port $Port..."
-    $Proc = Start-Process -FilePath $ExePath -ArgumentList "--luadebug" -WorkingDirectory $GameDir -PassThru
-    Send-MenuSequence -Proc $Proc
-    return $Proc
-}
+    function Send-MenuSequence([System.Diagnostics.Process]$Proc) {
+        for ($attempt = 0; $attempt -lt 24; $attempt++) {
+            if ($Proc.HasExited) { return }
+            if ([NativeInput]::FindWindowByPid([uint32]$Proc.Id) -ne [IntPtr]::Zero) { break }
+            Start-Sleep -Milliseconds 500
+        }
 
-$PyArgs = @(".\train_ppo.py", "--envs", $Envs, "--steps", $Steps, "--port", $BasePort)
-if ($Fresh) { $PyArgs += "--fresh" }
+        # Wait for intro to load
+        Start-Sleep -Milliseconds 4200
 
-Write-Host "[Launcher] Starting PPO trainer with $Envs instances..." -ForegroundColor Cyan
-$Trainer = Start-Process -FilePath "python" -ArgumentList $PyArgs -WorkingDirectory $ModDir -NoNewWindow -PassThru
-Start-Sleep -Seconds 3
+        # 1. Two Start
+        if (-not (Send-ScanKey $Proc $StartScan $false 650)) { return }
+        if (-not (Send-ScanKey $Proc $StartScan $false 1600)) { return }
 
-$GameProcs = @{}
-try {
+        # 2. Two Right Arrow (hardware scan code 0x4D + Extended flag)
+        if (-not (Send-ScanKey $Proc 0x4D $true 500)) { return }
+        if (-not (Send-ScanKey $Proc 0x4D $true 500)) { return }
+
+        # 3. Two Start
+        if (-not (Send-ScanKey $Proc $StartScan $false 750)) { return }
+        Send-ScanKey $Proc $StartScan $false 500 | Out-Null
+    }
+
+    function Start-IsaacInstance([int]$Index, [int]$Port) {
+        $env:ISAAC_RL_PORT = "$Port"
+        Set-Content -Path (Join-Path $ModDir "port.txt") -Value "$Port" -NoNewline
+        Write-Host "[Launcher] Spawning Isaac instance $($Index + 1)/$Envs on port $Port..."
+        $Proc = Start-Process -FilePath $ExePath -ArgumentList "--luadebug" -WorkingDirectory $GameDir -PassThru
+        Send-MenuSequence -Proc $Proc
+        return $Proc
+    }
+
+    Start-Sleep -Seconds 3
+
+    $GameProcs = @{}
     for ($i = 0; $i -lt $Envs; $i++) {
         $Port = $BasePort + $i
         $GameProcs[$i] = Start-IsaacInstance -Index $i -Port $Port
     }
 
-    Write-Host "[Launcher] All $Envs instances running with crash-watchdog active. Press Ctrl+C to stop." -ForegroundColor Green
+    Write-Host "[Launcher] All $Envs instances launched. Watchdog active." -ForegroundColor Green
 
-    while (-not $Trainer.HasExited) {
+    while ($true) {
         Start-Sleep -Seconds 5
         for ($i = 0; $i -lt $Envs; $i++) {
             $p = $GameProcs[$i]
@@ -98,14 +205,19 @@ try {
         }
     }
 }
+
+$Job = Start-Job -ScriptBlock $LauncherScript -ArgumentList $GameDir, $ExePath, $ModDir, $Envs, $BasePort, $StartKeyVk
+
+try {
+    $PyArgs = @(".\train_ppo.py", "--envs", $Envs, "--steps", $Steps, "--port", $BasePort)
+    if ($Fresh) { $PyArgs += "--fresh" }
+
+    Write-Host "[Launcher] Starting PPO trainer in foreground with $Envs instances..." -ForegroundColor Cyan
+    & python @PyArgs
+}
 finally {
-    Write-Host "`n[Launcher] Shutting down all Isaac instances..." -ForegroundColor Yellow
-    foreach ($p in $GameProcs.Values) {
-        if ($p -and -not $p.HasExited) {
-            Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue
-        }
-    }
-    if ($Trainer -and -not $Trainer.HasExited) {
-        Stop-Process -Id $Trainer.Id -Force -ErrorAction SilentlyContinue
-    }
+    Write-Host "`n[Launcher] Stopping background watchdog and closing all Isaac instances..." -ForegroundColor Yellow
+    Stop-Job -Job $Job -ErrorAction SilentlyContinue
+    Remove-Job -Job $Job -Force -ErrorAction SilentlyContinue
+    Get-Process -Name "isaac-ng" -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
 }
