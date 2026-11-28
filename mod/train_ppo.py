@@ -1,3 +1,4 @@
+import argparse
 import os
 import time
 from collections import deque
@@ -10,6 +11,13 @@ from gymnasium.vector import AsyncVectorEnv
 
 from isaac_env import IsaacCombatEnv
 
+def parse_args():
+    parser = argparse.ArgumentParser(description="Train PPO agent for Isaac RL")
+    parser.add_argument("--envs", type=int, default=8, help="Number of parallel Isaac instances (e.g., 8 or 14)")
+    parser.add_argument("--steps", type=int, default=3_000_000, help="Total environment timesteps")
+    parser.add_argument("--port", type=int, default=5555, help="Starting TCP port")
+    parser.add_argument("--fresh", action="store_true", help="Ignore v2 checkpoint and transfer from v1")
+    return parser.parse_args()
 
 def layer_init(layer, std=np.sqrt(2), bias_const=0.0):
     nn.init.orthogonal_(layer.weight, std)
@@ -98,10 +106,11 @@ def make_env(port: int):
 
 
 def train():
-    # --- Multi-Instance & PPO Hyperparameters ---
-    num_envs = 8            # Set to 12 if launching 12 Isaac instances (ports 5555..5566)
-    base_port = 5555
-    total_timesteps = 3_000_000
+    args = parse_args()
+    num_envs = args.envs
+    base_port = args.port
+    total_timesteps = args.steps
+    # --- PPO Hyperparameters ---
     rollout_steps = 512
     batch_size = num_envs * rollout_steps
     minibatch_size = 512
