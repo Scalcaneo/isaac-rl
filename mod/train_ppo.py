@@ -58,6 +58,42 @@ class ActorCritic(nn.Module):
         return action, log_prob, entropy, value
 
 
+def load_with_obs_transfer(agent: ActorCritic, checkpoint_dir: str, device: torch.device):
+    v2_path = os.path.join(checkpoint_dir, "ppo_isaac_v2_best.pt")
+    v1_path = os.path.join(checkpoint_dir, "ppo_isaac_best.pt")
+
+    if os.path.exists(v2_path):
+        agent.load_state_dict(torch.load(v2_path, map_location=device))
+        print(f"[PPO] Resumed v2 weights from {v2_path}")
+        return
+
+    if not os.path.exists(v1_path):
+        print("[PPO] No prior checkpoint found; starting fresh.")
+        return
+
+    old_sd = torch.load(v1_path, map_location=device)
+    new_sd = agent.state_dict()
+
+    # Old obs (106): [0:8 self+compass] + [8:16 8-dir rays] + [16:106 room/entities]
+    # New obs (114): [0:8 self+compass] + [8:24 8-dir x 2 radii] + [24:114 room/entities]
+    for key, new_tensor in new_sd.items():
+        if key not in old_sd:
+            continue
+        old_tensor = old_sd[key]
+        if old_tensor.shape == new_tensor.shape:
+            new_sd[key] = old_tensor
+        elif old_tensor.ndim == 2 and old_tensor.shape[1] == 106 and new_tensor.shape[1] == 114:
+            transferred = torch.zeros_like(new_tensor)
+            transferred[:, 0:8] = old_tensor[:, 0:8]          # Self state + frontier compass
+            transferred[:, 8:24:2] = old_tensor[:, 8:16]      # 8 near-wall sensors (40.0 units)
+            # Odd columns 9:24:2 (80.0-unit sensors) stay 0.0 initially
+            transferred[:, 24:114] = old_tensor[:, 16:106]    # Room type, enemies, projs, doors, pickups
+            new_sd[key] = transferred
+
+    agent.load_state_dict(new_sd)
+    print(f"[PPO] Transferred 106-dim weights -> 114-dim model from {v1_path}")
+
+
 def make_env(port: int):
     def _thunk():
         return IsaacCombatEnv(port=port)
@@ -94,11 +130,7 @@ def train():
     move_dim, shoot_dim = envs.single_action_space.nvec
 
     agent = ActorCritic(obs_dim, int(move_dim), int(shoot_dim)).to(device)
-
-    resume_path = os.path.join(checkpoint_dir, "ppo_isaac_v2_best.pt")
-    if os.path.exists(resume_path):
-        agent.load_state_dict(torch.load(resume_path, map_location=device))
-        print(f"[PPO] Resumed weights from {resume_path}")
+    load_with_obs_transfer(agent, checkpoint_dir, device)
 
     optimizer = optim.Adam(agent.parameters(), lr=learning_rate, eps=1e-5)
 

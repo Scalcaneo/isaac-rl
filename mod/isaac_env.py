@@ -10,7 +10,7 @@ class IsaacCombatEnv(gym.Env):
     """
     Custom Gymnasium environment for aggressive combat and full-floor exploration in The Binding of Isaac.
     Includes a live floor-graph BFS frontier compass, 16 dual-radius wall sensors, anti-wall-pinning
-    penalties, and combat-aware stagnation timeouts so boss fights never truncate prematurely.
+    penalties, anti-spawn-camping shaping, and combat-aware stagnation timeouts.
     """
 
     metadata = {"render_modes": ["human"]}
@@ -83,6 +83,7 @@ class IsaacCombatEnv(gym.Env):
         self.max_steps = max_steps
         self.max_no_progress = max_no_progress
         self.no_progress_steps = 0.0
+        self.clear_room_steps = 0
 
         self.action_space = spaces.MultiDiscrete([len(self.MOVE_MAP), len(self.SHOOT_MAP)])
 
@@ -374,6 +375,7 @@ class IsaacCombatEnv(gym.Env):
 
         self.step_count = 0
         self.no_progress_steps = 0.0
+        self.clear_room_steps = 0
         self.prev_hp = state["hp"]
         self.prev_total_enemy_hp = sum(e[4] for e in state["enemies"])
         self.prev_room_idx = state["room_idx"]
@@ -410,6 +412,7 @@ class IsaacCombatEnv(gym.Env):
         # 1. Room transition & discovery reward
         curr_room = state["room_idx"]
         if curr_room != self.prev_room_idx:
+            self.clear_room_steps = 0
             if curr_room not in self.visited_rooms:
                 self.visited_rooms.add(curr_room)
                 reward += self.ROOM_DISCOVERY_REWARD.get(state["room_type"], 1.0)
@@ -424,19 +427,19 @@ class IsaacCombatEnv(gym.Env):
         curr_enemy_hp = sum(e[4] for e in state["enemies"])
         if curr_enemy_hp < self.prev_total_enemy_hp:
             dmg_dealt = self.prev_total_enemy_hp - curr_enemy_hp
-            reward += min(dmg_dealt * 0.04, 2.5)
+            reward += min(dmg_dealt * 0.06, 3.0)
             made_progress = True
         self.prev_total_enemy_hp = curr_enemy_hp
 
         if state["is_clear"] and not self.prev_is_clear:
-            reward += 1.50
+            reward += 2.50
             made_progress = True
         self.prev_is_clear = state["is_clear"]
 
         # 3. Damage taken & death penalty
         if state["hp"] < self.prev_hp:
             hp_lost = self.prev_hp - state["hp"]
-            reward -= hp_lost * 2.5
+            reward -= hp_lost * 2.0
         elif state["hp"] > self.prev_hp:
             reward += (state["hp"] - self.prev_hp) * 0.75
         self.prev_hp = state["hp"]
@@ -457,8 +460,12 @@ class IsaacCombatEnv(gym.Env):
         if len(state["enemies"]) > 0 and state["collides_grid"] and wants_to_move and speed < 1.0:
             reward -= 0.012
 
-        # 6. Frontier navigation shaping when room is clear
+        # 6. Anti-spawn-camping penalty & frontier navigation shaping when room is clear
         if state["is_clear"] and len(state["enemies"]) == 0:
+            self.clear_room_steps += 1
+            if self.clear_room_steps > 45:
+                reward -= 0.015
+
             nav_target = self._compute_nav_target(state)
             if nav_target is not None:
                 dist = math.hypot(nav_target[0] - state["pos"][0], nav_target[1] - state["pos"][1])
@@ -469,6 +476,7 @@ class IsaacCombatEnv(gym.Env):
             else:
                 self.prev_target_dist = None
         else:
+            self.clear_room_steps = 0
             self.prev_target_dist = None
 
         # 7. Combat-aware stagnation timeout (prevents mid-boss & backtracking truncation)
@@ -482,9 +490,13 @@ class IsaacCombatEnv(gym.Env):
 
         terminated = state["hp"] <= 0
         if terminated:
-            reward -= 5.0
+            reward -= 4.0
 
-        truncated = (self.no_progress_steps >= self.max_no_progress) or (self.step_count >= self.max_steps)
+        stagnated = self.no_progress_steps >= self.max_no_progress
+        if stagnated and state["is_clear"]:
+            reward -= 4.0  # Ensures camping Room 1 is never cheaper than fighting
+
+        truncated = stagnated or (self.step_count >= self.max_steps)
 
         info = {"rooms_visited": len(self.visited_rooms)}
         return self._build_obs(state), float(reward), terminated, truncated, info
