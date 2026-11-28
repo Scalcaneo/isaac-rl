@@ -9,7 +9,7 @@ from gymnasium import spaces
 class IsaacCombatEnv(gym.Env):
     """
     Custom Gymnasium environment for aggressive, low-damage combat and full-floor exploration
-    in The Binding of Isaac.
+    in The Binding of Isaac, with automatic TCP socket recovery on client disconnect.
     """
 
     metadata = {"render_modes": ["human"]}
@@ -85,7 +85,6 @@ class IsaacCombatEnv(gym.Env):
         self.clear_room_steps = 0
         self.pickup_chase_steps = 0
 
-        # Per-room trackers (prevent infinite farming & reward flawless room clears)
         self.room_dmg_reward_earned = 0.0
         self.room_dmg_taken = 0.0
 
@@ -105,33 +104,57 @@ class IsaacCombatEnv(gym.Env):
         )
         self.observation_space = spaces.Box(low=-10.0, high=10.0, shape=(obs_dim,), dtype=np.float32)
 
-        self.server_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        self.server_sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        self.server_sock.bind((self.host, self.port))
-        self.server_sock.listen(1)
+        self.server_sock = None
         self.conn = None
         self.stream = None
         self.has_initial_packet = False
+        self._open_listener()
 
         self.prev_hp = None
         self.prev_total_enemy_hp = None
         self.prev_room_idx = None
         self.visited_rooms = set()
-        self.room_neighbors = {}       # room_idx -> set of adjacent target_room_idx
-        self.room_has_unvisited = {}   # room_idx -> bool
+        self.room_neighbors = {}
+        self.room_has_unvisited = {}
         self.prev_item_count = 0
         self.prev_pickup_count = 0
         self.prev_is_clear = True
         self.prev_target_dist = None
         self.step_count = 0
 
+    def _open_listener(self):
+        if self.server_sock:
+            try:
+                self.server_sock.close()
+            except Exception:
+                pass
+        self.server_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        self.server_sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        self.server_sock.bind((self.host, self.port))
+        self.server_sock.listen(1)
+
+    def _drop_client(self):
+        for obj in (self.stream, self.conn):
+            if obj:
+                try:
+                    obj.close()
+                except Exception:
+                    pass
+        self.stream = None
+        self.conn = None
+        self.has_initial_packet = False
+
     def _ensure_connected(self):
         if self.conn is None:
+            if self.server_sock is None or self.server_sock.fileno() == -1:
+                self._open_listener()
             print(f"[IsaacEnv] Waiting for Isaac client on {self.host}:{self.port}...")
             self.conn, addr = self.server_sock.accept()
             self.conn.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            self.conn.settimeout(15.0)
             self.stream = self.conn.makefile("r", encoding="utf-8")
             self.server_sock.close()
+            self.server_sock = None
             self.has_initial_packet = False
             print(f"[IsaacEnv] Connected to {addr} on port {self.port}!")
 
@@ -228,12 +251,10 @@ class IsaacCombatEnv(gym.Env):
         if not open_doors:
             return None
 
-        # 1. Direct unvisited door (prefer Treasure/Boss/Normal over Sacrifice/Curse)
         unvisited = [d for d in open_doors if d[4] not in self.visited_rooms and d[3] not in (10, 13)]
         if unvisited:
             return min(unvisited, key=lambda d: math.hypot(d[0] - px, d[1] - py))
 
-        # 2. BFS over known floor graph to find which door leads toward an unexplored room
         start = state["room_idx"]
         queue = deque([(start, None)])
         seen = {start}
@@ -248,7 +269,6 @@ class IsaacCombatEnv(gym.Env):
                     seen.add(nxt)
                     queue.append((nxt, nxt if first_step_room is None else first_step_room))
 
-        # 3. Fallback: nearest open door
         return min(open_doors, key=lambda d: math.hypot(d[0] - px, d[1] - py))
 
     def _encode_room_type(self, room_type: int) -> list:
@@ -264,7 +284,6 @@ class IsaacCombatEnv(gym.Env):
         """
         px, py = state["pos"]
         if state["pickups"] and self.pickup_chase_steps < 50:
-            # Always prioritize pedestal collectibles (variant == 100), otherwise nearest pickup
             collectibles = [p for p in state["pickups"] if p[2] == 100]
             pool = collectibles if collectibles else state["pickups"]
             best_p = min(pool, key=lambda p: math.hypot(p[0] - px, p[1] - py))
@@ -369,18 +388,24 @@ class IsaacCombatEnv(gym.Env):
 
     def reset(self, seed=None, options=None):
         super().reset(seed=seed)
-        self._ensure_connected()
 
-        if not self.has_initial_packet:
-            state = self._read_state_packet()
-            self.has_initial_packet = True
-        else:
-            self._send_command("RESET")
-            while True:
-                state = self._read_state_packet()
-                if state["tick"] <= 12 and state["hp"] > 0:
-                    break
-                self._send_command("0.0,0.0,0.0,0.0")
+        while True:
+            try:
+                self._ensure_connected()
+                if not self.has_initial_packet:
+                    state = self._read_state_packet()
+                    self.has_initial_packet = True
+                else:
+                    self._send_command("RESET")
+                    while True:
+                        state = self._read_state_packet()
+                        if state["tick"] <= 12 and state["hp"] > 0:
+                            break
+                        self._send_command("0.0,0.0,0.0,0.0")
+                break
+            except (ConnectionError, OSError) as e:
+                print(f"[IsaacEnv:{self.port}] Connection lost during reset ({e}); waiting for reconnect...")
+                self._drop_client()
 
         self.step_count = 0
         self.no_progress_steps = 0.0
@@ -415,11 +440,18 @@ class IsaacCombatEnv(gym.Env):
         mx, my = self.MOVE_MAP[move_idx]
         sx, sy = self.SHOOT_MAP[shoot_idx]
 
-        self._send_command(f"{mx:.3f},{my:.3f},{sx:.3f},{sy:.3f}")
-        state = self._read_state_packet()
+        try:
+            self._send_command(f"{mx:.3f},{my:.3f},{sx:.3f},{sy:.3f}")
+            state = self._read_state_packet()
+        except (ConnectionError, OSError) as e:
+            print(f"[IsaacEnv:{self.port}] Connection dropped mid-step ({e}); truncating episode & reconnecting...")
+            self._drop_client()
+            obs, info = self.reset()
+            return obs, 0.0, False, True, info
+
         self.step_count += 1
 
-        reward = -0.002  # Slight step cost to encourage decisive play
+        reward = -0.002
         made_progress = False
         is_boss_room = state["room_type"] in (5, 6)
 
@@ -493,19 +525,16 @@ class IsaacCombatEnv(gym.Env):
             if state["collides_grid"] and wants_to_move and speed < 1.0:
                 reward -= 0.015
 
-            # Encourage aggressive kiting: shooting toward enemies at safe mid-range (115..270 units)
             nearest_e = min(state["enemies"], key=lambda e: math.hypot(e[0] - px, e[1] - py))
             edx, edy = nearest_e[0] - px, nearest_e[1] - py
             edist = math.hypot(edx, edy)
             if edist < 85.0:
-                # Stronger penalty the closer Isaac gets to contact range
                 reward -= 0.015 * (1.0 - edist / 85.0)
             elif is_shooting and 115.0 <= edist <= 270.0:
                 aim_align = (sx * (edx / edist)) + (sy * (edy / edist))
                 if aim_align > 0.6:
                     reward += 0.006
         else:
-            # Penalize shooting in empty rooms (stops shooting at items/walls)
             if is_shooting:
                 reward -= 0.005
 
@@ -555,16 +584,7 @@ class IsaacCombatEnv(gym.Env):
         return self._build_obs(state), float(np.clip(reward, -10.0, 10.0)), terminated, truncated, info
 
     def close(self):
-        if self.stream:
-            try:
-                self.stream.close()
-            except Exception:
-                pass
-        if self.conn:
-            try:
-                self.conn.close()
-            except Exception:
-                pass
+        self._drop_client()
         if self.server_sock:
             try:
                 self.server_sock.close()

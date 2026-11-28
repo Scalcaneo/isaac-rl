@@ -11,6 +11,7 @@ from gymnasium.vector import AsyncVectorEnv
 
 from isaac_env import IsaacCombatEnv
 
+
 def parse_args():
     parser = argparse.ArgumentParser(description="Train PPO agent for Isaac RL")
     parser.add_argument("--envs", type=int, default=8, help="Number of parallel Isaac instances (e.g., 8 or 14)")
@@ -18,6 +19,7 @@ def parse_args():
     parser.add_argument("--port", type=int, default=5555, help="Starting TCP port")
     parser.add_argument("--fresh", action="store_true", help="Ignore v2 checkpoint and transfer from v1")
     return parser.parse_args()
+
 
 def layer_init(layer, std=np.sqrt(2), bias_const=0.0):
     nn.init.orthogonal_(layer.weight, std)
@@ -66,11 +68,11 @@ class ActorCritic(nn.Module):
         return action, log_prob, entropy, value
 
 
-def load_with_obs_transfer(agent: ActorCritic, checkpoint_dir: str, device: torch.device):
+def load_with_obs_transfer(agent: ActorCritic, checkpoint_dir: str, device: torch.device, fresh: bool = False):
     v2_path = os.path.join(checkpoint_dir, "ppo_isaac_v2_best.pt")
     v1_path = os.path.join(checkpoint_dir, "ppo_isaac_best.pt")
 
-    if os.path.exists(v2_path):
+    if not fresh and os.path.exists(v2_path):
         agent.load_state_dict(torch.load(v2_path, map_location=device))
         print(f"[PPO] Resumed v2 weights from {v2_path}")
         return
@@ -110,10 +112,10 @@ def train():
     num_envs = args.envs
     base_port = args.port
     total_timesteps = args.steps
-    # --- PPO Hyperparameters ---
+
     rollout_steps = 512
     batch_size = num_envs * rollout_steps
-    minibatch_size = 512
+    minibatch_size = max(512, batch_size // 8)
     update_epochs = 4
     gamma = 0.99
     gae_lambda = 0.95
@@ -137,7 +139,7 @@ def train():
     move_dim, shoot_dim = envs.single_action_space.nvec
 
     agent = ActorCritic(obs_dim, int(move_dim), int(shoot_dim)).to(device)
-    load_with_obs_transfer(agent, checkpoint_dir, device)
+    load_with_obs_transfer(agent, checkpoint_dir, device, fresh=args.fresh)
 
     optimizer = optim.Adam(agent.parameters(), lr=learning_rate, eps=1e-5)
 
