@@ -74,8 +74,6 @@ def load_with_obs_transfer(agent: ActorCritic, checkpoint_dir: str, device: torc
     old_sd = torch.load(v1_path, map_location=device)
     new_sd = agent.state_dict()
 
-    # Old obs (106): [0:8 self+compass] + [8:16 8-dir rays] + [16:106 room/entities]
-    # New obs (114): [0:8 self+compass] + [8:24 8-dir x 2 radii] + [24:114 room/entities]
     for key, new_tensor in new_sd.items():
         if key not in old_sd:
             continue
@@ -84,10 +82,9 @@ def load_with_obs_transfer(agent: ActorCritic, checkpoint_dir: str, device: torc
             new_sd[key] = old_tensor
         elif old_tensor.ndim == 2 and old_tensor.shape[1] == 106 and new_tensor.shape[1] == 114:
             transferred = torch.zeros_like(new_tensor)
-            transferred[:, 0:8] = old_tensor[:, 0:8]          # Self state + frontier compass
-            transferred[:, 8:24:2] = old_tensor[:, 8:16]      # 8 near-wall sensors (40.0 units)
-            # Odd columns 9:24:2 (80.0-unit sensors) stay 0.0 initially
-            transferred[:, 24:114] = old_tensor[:, 16:106]    # Room type, enemies, projs, doors, pickups
+            transferred[:, 0:8] = old_tensor[:, 0:8]
+            transferred[:, 8:24:2] = old_tensor[:, 8:16]
+            transferred[:, 24:114] = old_tensor[:, 16:106]
             new_sd[key] = transferred
 
     agent.load_state_dict(new_sd)
@@ -112,7 +109,7 @@ def train():
     gamma = 0.99
     gae_lambda = 0.95
     clip_coef = 0.2
-    ent_coef = 0.015
+    ent_coef = 0.02         # Slightly higher entropy to break out of local optima
     vf_coef = 0.5
     max_grad_norm = 0.5
     learning_rate = 2.5e-4
@@ -134,7 +131,6 @@ def train():
 
     optimizer = optim.Adam(agent.parameters(), lr=learning_rate, eps=1e-5)
 
-    # Vectorized rollout buffers: (rollout_steps, num_envs, ...)
     obs_buf = torch.zeros((rollout_steps, num_envs, obs_dim), device=device)
     actions_buf = torch.zeros((rollout_steps, num_envs, 2), dtype=torch.long, device=device)
     logprobs_buf = torch.zeros((rollout_steps, num_envs), device=device)
@@ -153,7 +149,7 @@ def train():
     ep_lengths = np.zeros(num_envs, dtype=np.int32)
     completed_returns = deque(maxlen=20)
     completed_rooms = deque(maxlen=20)
-    best_avg_return = -float("inf")
+    best_avg_score = -float("inf")
 
     start_time = time.time()
 
@@ -260,10 +256,12 @@ def train():
                 f"PG Loss: {pg_loss.item():+.4f} | V Loss: {v_loss.item():.4f}"
             )
 
-            if len(completed_returns) >= 10 and avg_ret > best_avg_return:
-                best_avg_return = avg_ret
+            # Save best model using combined return + room exploration score
+            composite_score = avg_ret + (avg_rooms * 2.0)
+            if len(completed_returns) >= 10 and composite_score > best_avg_score:
+                best_avg_score = composite_score
                 torch.save(agent.state_dict(), os.path.join(checkpoint_dir, "ppo_isaac_v2_best.pt"))
-                print(f"  [New Best Model] Avg20 Return: {best_avg_return:+.2f}")
+                print(f"  [New Best Model] Avg20 Return: {avg_ret:+.2f} | Avg20 Rooms: {avg_rooms:.1f}")
 
             if update % 20 == 0:
                 ckpt_path = os.path.join(checkpoint_dir, f"ppo_isaac_v2_step{global_step}.pt")

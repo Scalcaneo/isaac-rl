@@ -8,9 +8,8 @@ from gymnasium import spaces
 
 class IsaacCombatEnv(gym.Env):
     """
-    Custom Gymnasium environment for aggressive combat and full-floor exploration in The Binding of Isaac.
-    Includes a live floor-graph BFS frontier compass, 16 dual-radius wall sensors, anti-wall-pinning
-    penalties, anti-spawn-camping shaping, and combat-aware stagnation timeouts.
+    Custom Gymnasium environment for aggressive, low-damage combat and full-floor exploration
+    in The Binding of Isaac.
     """
 
     metadata = {"render_modes": ["human"]}
@@ -56,17 +55,17 @@ class IsaacCombatEnv(gym.Env):
     }
 
     ROOM_DISCOVERY_REWARD = {
-        1: 1.25,    # Normal room
-        4: 3.00,    # Treasure room
-        12: 2.50,   # Library
-        24: 3.00,   # Planetarium
-        5: 2.50,    # Boss room
-        6: 1.50,    # Mini-boss
-        2: 1.00,    # Shop
-        7: 2.00,    # Secret room
-        8: 2.00,    # Super secret room
-        14: 2.50,   # Devil room
-        15: 2.50,   # Angel room
+        1: 2.50,    # Normal room
+        4: 5.00,    # Treasure room
+        12: 4.00,   # Library
+        24: 5.00,   # Planetarium
+        5: 5.00,    # Boss room
+        6: 3.00,    # Mini-boss
+        2: 2.00,    # Shop
+        7: 3.50,    # Secret room
+        8: 3.50,    # Super secret room
+        14: 4.50,   # Devil room
+        15: 4.50,   # Angel room
         13: -0.50,  # Sacrifice room
         10: -0.50,  # Curse room
     }
@@ -76,7 +75,7 @@ class IsaacCombatEnv(gym.Env):
     MAX_DOORS = 4
     MAX_PICKUPS = 3
 
-    def __init__(self, host: str = "0.0.0.0", port: int = 5555, max_steps: int = 3000, max_no_progress: int = 600):
+    def __init__(self, host: str = "0.0.0.0", port: int = 5555, max_steps: int = 3000, max_no_progress: int = 500):
         super().__init__()
         self.host = host
         self.port = port
@@ -84,6 +83,11 @@ class IsaacCombatEnv(gym.Env):
         self.max_no_progress = max_no_progress
         self.no_progress_steps = 0.0
         self.clear_room_steps = 0
+        self.pickup_chase_steps = 0
+
+        # Per-room trackers (prevent infinite farming & reward flawless room clears)
+        self.room_dmg_reward_earned = 0.0
+        self.room_dmg_taken = 0.0
 
         self.action_space = spaces.MultiDiscrete([len(self.MOVE_MAP), len(self.SHOOT_MAP)])
 
@@ -254,11 +258,18 @@ class IsaacCombatEnv(gym.Env):
         return vec
 
     def _compute_nav_target(self, state: dict):
-        """Returns (target_x, target_y) for pickups or frontier door when room is clear."""
+        """
+        Returns (target_x, target_y) for reachable pickups or frontier door when room is clear.
+        Abandons pickups after 50 steps so unreachable items/full-health hearts never trap Isaac.
+        """
         px, py = state["pos"]
-        if state["pickups"]:
-            best_p = min(state["pickups"], key=lambda p: math.hypot(p[0] - px, p[1] - py))
+        if state["pickups"] and self.pickup_chase_steps < 50:
+            # Always prioritize pedestal collectibles (variant == 100), otherwise nearest pickup
+            collectibles = [p for p in state["pickups"] if p[2] == 100]
+            pool = collectibles if collectibles else state["pickups"]
+            best_p = min(pool, key=lambda p: math.hypot(p[0] - px, p[1] - py))
             return (best_p[0], best_p[1])
+
         frontier_door = self._get_frontier_door(state)
         if frontier_door is not None:
             return (frontier_door[0], frontier_door[1])
@@ -361,12 +372,10 @@ class IsaacCombatEnv(gym.Env):
         self._ensure_connected()
 
         if not self.has_initial_packet:
-            # First handshake after Isaac connects: read initial state without forcing an extra restart
             state = self._read_state_packet()
             self.has_initial_packet = True
         else:
             self._send_command("RESET")
-            # Read until Lua confirms the restarted run (tick resets back to <= 12)
             while True:
                 state = self._read_state_packet()
                 if state["tick"] <= 12 and state["hp"] > 0:
@@ -376,6 +385,10 @@ class IsaacCombatEnv(gym.Env):
         self.step_count = 0
         self.no_progress_steps = 0.0
         self.clear_room_steps = 0
+        self.pickup_chase_steps = 0
+        self.room_dmg_reward_earned = 0.0
+        self.room_dmg_taken = 0.0
+
         self.prev_hp = state["hp"]
         self.prev_total_enemy_hp = sum(e[4] for e in state["enemies"])
         self.prev_room_idx = state["room_idx"]
@@ -408,14 +421,18 @@ class IsaacCombatEnv(gym.Env):
 
         reward = -0.002  # Slight step cost to encourage decisive play
         made_progress = False
+        is_boss_room = state["room_type"] in (5, 6)
 
         # 1. Room transition & discovery reward
         curr_room = state["room_idx"]
         if curr_room != self.prev_room_idx:
             self.clear_room_steps = 0
+            self.pickup_chase_steps = 0
+            self.room_dmg_reward_earned = 0.0
+            self.room_dmg_taken = 0.0
             if curr_room not in self.visited_rooms:
                 self.visited_rooms.add(curr_room)
-                reward += self.ROOM_DISCOVERY_REWARD.get(state["room_type"], 1.0)
+                reward += self.ROOM_DISCOVERY_REWARD.get(state["room_type"], 2.0)
                 made_progress = True
             self.prev_room_idx = curr_room
             self.prev_total_enemy_hp = sum(e[4] for e in state["enemies"])
@@ -423,55 +440,91 @@ class IsaacCombatEnv(gym.Env):
 
         self._update_floor_graph(state)
 
-        # 2. Combat damage dealt & room clear bonus
+        # 2. Combat damage dealt (capped per room to prevent infinite spawner/Globin farming)
         curr_enemy_hp = sum(e[4] for e in state["enemies"])
+        max_room_dmg_reward = 12.0 if is_boss_room else 4.5
         if curr_enemy_hp < self.prev_total_enemy_hp:
             dmg_dealt = self.prev_total_enemy_hp - curr_enemy_hp
-            reward += min(dmg_dealt * 0.06, 3.0)
-            made_progress = True
+            raw_dmg_rew = min(dmg_dealt * 0.08, 2.5)
+            allowed_rew = max(0.0, max_room_dmg_reward - self.room_dmg_reward_earned)
+            actual_dmg_rew = min(raw_dmg_rew, allowed_rew)
+            if actual_dmg_rew > 0.0:
+                reward += actual_dmg_rew
+                self.room_dmg_reward_earned += actual_dmg_rew
+                made_progress = True
         self.prev_total_enemy_hp = curr_enemy_hp
-
-        if state["is_clear"] and not self.prev_is_clear:
-            reward += 2.50
-            made_progress = True
-        self.prev_is_clear = state["is_clear"]
 
         # 3. Damage taken & death penalty
         if state["hp"] < self.prev_hp:
             hp_lost = self.prev_hp - state["hp"]
-            reward -= hp_lost * 2.0
+            self.room_dmg_taken += hp_lost
+            reward -= hp_lost * 1.5
         elif state["hp"] > self.prev_hp:
             reward += (state["hp"] - self.prev_hp) * 0.75
         self.prev_hp = state["hp"]
 
-        # 4. Collectible / Pickup acquisition
+        # 4. Room clear + Flawless (no-damage) combat bonus
+        if state["is_clear"] and not self.prev_is_clear:
+            clear_bonus = 6.0 if is_boss_room else 3.0
+            flawless_bonus = 2.0 if self.room_dmg_taken == 0 else 0.0
+            reward += clear_bonus + flawless_bonus
+            made_progress = True
+        self.prev_is_clear = state["is_clear"]
+
+        # 5. Collectible / Pickup acquisition
         if state["item_count"] > self.prev_item_count:
-            reward += 2.0 * (state["item_count"] - self.prev_item_count)
+            reward += 3.0 * (state["item_count"] - self.prev_item_count)
+            self.pickup_chase_steps = 0
             made_progress = True
         elif state["is_clear"] and len(state["pickups"]) < self.prev_pickup_count:
-            reward += 0.50
+            reward += 0.75
+            self.pickup_chase_steps = 0
             made_progress = True
         self.prev_item_count = state["item_count"]
         self.prev_pickup_count = len(state["pickups"])
 
-        # 5. Anti-wall-pinning penalty during combat
+        # 6. Combat kiting & anti-wall-pinning shaping
+        px, py = state["pos"]
         speed = math.hypot(state["vel"][0], state["vel"][1])
         wants_to_move = (abs(mx) + abs(my)) > 0.0
-        if len(state["enemies"]) > 0 and state["collides_grid"] and wants_to_move and speed < 1.0:
-            reward -= 0.012
+        is_shooting = (abs(sx) + abs(sy)) > 0.0
 
-        # 6. Anti-spawn-camping penalty & frontier navigation shaping when room is clear
+        if len(state["enemies"]) > 0:
+            if state["collides_grid"] and wants_to_move and speed < 1.0:
+                reward -= 0.015
+
+            # Encourage aggressive kiting: shooting toward enemies at safe mid-range (110..260 units)
+            nearest_e = min(state["enemies"], key=lambda e: math.hypot(e[0] - px, e[1] - py))
+            edx, edy = nearest_e[0] - px, nearest_e[1] - py
+            edist = math.hypot(edx, edy)
+            if edist < 65.0:
+                reward -= 0.008  # Too close: penalize walking into contact damage
+            elif is_shooting and 110.0 <= edist <= 260.0:
+                aim_align = (sx * (edx / edist)) + (sy * (edy / edist))
+                if aim_align > 0.6:
+                    reward += 0.006
+        else:
+            # Penalize shooting in empty rooms (stops shooting at items/walls)
+            if is_shooting:
+                reward -= 0.005
+
+        # 7. Anti-spawn-camping & frontier navigation shaping when room is clear
         if state["is_clear"] and len(state["enemies"]) == 0:
             self.clear_room_steps += 1
-            if self.clear_room_steps > 45:
+            if state["pickups"]:
+                self.pickup_chase_steps += 1
+            else:
+                self.pickup_chase_steps = 0
+
+            if self.clear_room_steps > 40:
                 reward -= 0.015
 
             nav_target = self._compute_nav_target(state)
             if nav_target is not None:
-                dist = math.hypot(nav_target[0] - state["pos"][0], nav_target[1] - state["pos"][1])
+                dist = math.hypot(nav_target[0] - px, nav_target[1] - py)
                 if self.prev_target_dist is not None:
                     delta_dist = self.prev_target_dist - dist
-                    reward += float(np.clip(delta_dist * 0.004, -0.04, 0.04))
+                    reward += float(np.clip(delta_dist * 0.008, -0.05, 0.05))
                 self.prev_target_dist = dist
             else:
                 self.prev_target_dist = None
@@ -479,27 +532,26 @@ class IsaacCombatEnv(gym.Env):
             self.clear_room_steps = 0
             self.prev_target_dist = None
 
-        # 7. Combat-aware stagnation timeout (prevents mid-boss & backtracking truncation)
+        # 8. Combat-aware stagnation timeout
         if made_progress:
             self.no_progress_steps = 0.0
         elif len(state["enemies"]) > 0:
-            is_boss = state["room_type"] in (5, 6)
-            self.no_progress_steps += 0.20 if is_boss else 0.45
+            self.no_progress_steps += 0.25 if is_boss_room else 0.50
         else:
             self.no_progress_steps += 1.0
 
         terminated = state["hp"] <= 0
         if terminated:
-            reward -= 4.0
+            reward -= 5.0
 
         stagnated = self.no_progress_steps >= self.max_no_progress
         if stagnated and state["is_clear"]:
-            reward -= 4.0  # Ensures camping Room 1 is never cheaper than fighting
+            reward -= 4.0
 
         truncated = stagnated or (self.step_count >= self.max_steps)
 
         info = {"rooms_visited": len(self.visited_rooms)}
-        return self._build_obs(state), float(reward), terminated, truncated, info
+        return self._build_obs(state), float(np.clip(reward, -10.0, 10.0)), terminated, truncated, info
 
     def close(self):
         if self.stream:
