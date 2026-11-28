@@ -493,13 +493,14 @@ class IsaacCombatEnv(gym.Env):
             if state["collides_grid"] and wants_to_move and speed < 1.0:
                 reward -= 0.015
 
-            # Encourage aggressive kiting: shooting toward enemies at safe mid-range (110..260 units)
+            # Encourage aggressive kiting: shooting toward enemies at safe mid-range (115..270 units)
             nearest_e = min(state["enemies"], key=lambda e: math.hypot(e[0] - px, e[1] - py))
             edx, edy = nearest_e[0] - px, nearest_e[1] - py
             edist = math.hypot(edx, edy)
-            if edist < 65.0:
-                reward -= 0.008  # Too close: penalize walking into contact damage
-            elif is_shooting and 110.0 <= edist <= 260.0:
+            if edist < 85.0:
+                # Stronger penalty the closer Isaac gets to contact range
+                reward -= 0.015 * (1.0 - edist / 85.0)
+            elif is_shooting and 115.0 <= edist <= 270.0:
                 aim_align = (sx * (edx / edist)) + (sy * (edy / edist))
                 if aim_align > 0.6:
                     reward += 0.006

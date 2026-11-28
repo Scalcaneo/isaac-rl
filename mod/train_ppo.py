@@ -99,17 +99,18 @@ def make_env(port: int):
 
 def train():
     # --- Multi-Instance & PPO Hyperparameters ---
-    num_envs = 8            # Ports 5555..5562 (use 14 for overnight runs on 9950X3D)
+    num_envs = 8            # Set to 12 if launching 12 Isaac instances (ports 5555..5566)
     base_port = 5555
     total_timesteps = 3_000_000
-    rollout_steps = 512     # 512 steps x 8 envs = 4,096 transitions per update
+    rollout_steps = 512
     batch_size = num_envs * rollout_steps
     minibatch_size = 512
     update_epochs = 4
     gamma = 0.99
     gae_lambda = 0.95
     clip_coef = 0.2
-    ent_coef = 0.02         # Slightly higher entropy to break out of local optima
+    ent_coef_start = 0.02
+    ent_coef_end = 0.005
     vf_coef = 0.5
     max_grad_norm = 0.5
     learning_rate = 2.5e-4
@@ -155,8 +156,10 @@ def train():
 
     try:
         for update in range(1, num_updates + 1):
-            frac = 1.0 - (update - 1.0) / num_updates
-            optimizer.param_groups[0]["lr"] = frac * learning_rate
+            progress = (update - 1.0) / num_updates
+            frac = 1.0 - progress
+            optimizer.param_groups[0]["lr"] = max(frac * learning_rate, 2.5e-5)
+            ent_coef = ent_coef_start + progress * (ent_coef_end - ent_coef_start)
 
             # 1. Collect parallel rollouts across all instances
             for step in range(rollout_steps):
@@ -172,13 +175,26 @@ def train():
                 logprobs_buf[step] = logprob
 
                 next_obs_np, rewards, terminateds, truncateds, infos = envs.step(action.cpu().numpy())
-                rewards_buf[step] = torch.tensor(rewards, dtype=torch.float32, device=device)
+                episode_ended = np.logical_or(terminateds, truncateds)
+
+                # Bootstrap value on truncation using final_observation so GAE never leaks across resets
+                step_rewards = rewards.copy()
+                if "final_observation" in infos:
+                    for i in range(num_envs):
+                        if truncateds[i] and not terminateds[i] and infos["final_observation"][i] is not None:
+                            with torch.no_grad():
+                                fin_obs = torch.tensor(
+                                    infos["final_observation"][i], dtype=torch.float32, device=device
+                                ).unsqueeze(0)
+                                step_rewards[i] += gamma * agent.get_value(fin_obs).item()
+
+                rewards_buf[step] = torch.tensor(step_rewards, dtype=torch.float32, device=device)
 
                 ep_returns += rewards
                 ep_lengths += 1
 
                 for i in range(num_envs):
-                    if terminateds[i] or truncateds[i]:
+                    if episode_ended[i]:
                         rooms = 1
                         if "final_info" in infos and infos["final_info"][i] is not None:
                             rooms = infos["final_info"][i].get("rooms_visited", 1)
@@ -195,7 +211,7 @@ def train():
                         ep_lengths[i] = 0
 
                 next_obs = torch.tensor(next_obs_np, dtype=torch.float32, device=device)
-                next_done = torch.tensor(terminateds.astype(np.float32), dtype=torch.float32, device=device)
+                next_done = torch.tensor(episode_ended.astype(np.float32), dtype=torch.float32, device=device)
 
             # 2. Vectorized Generalized Advantage Estimation (GAE)
             with torch.no_grad():
@@ -256,7 +272,6 @@ def train():
                 f"PG Loss: {pg_loss.item():+.4f} | V Loss: {v_loss.item():.4f}"
             )
 
-            # Save best model using combined return + room exploration score
             composite_score = avg_ret + (avg_rooms * 2.0)
             if len(completed_returns) >= 10 and composite_score > best_avg_score:
                 best_avg_score = composite_score
