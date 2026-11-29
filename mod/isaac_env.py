@@ -59,7 +59,7 @@ class IsaacCombatEnv(gym.Env):
         4: 5.00,    # Treasure room
         12: 4.00,   # Library
         24: 5.00,   # Planetarium
-        5: 5.50,    # Boss room
+        5: 6.00,    # Boss room
         6: 3.50,    # Mini-boss
         2: 2.00,    # Shop
         7: 3.50,    # Secret room
@@ -84,6 +84,7 @@ class IsaacCombatEnv(gym.Env):
         self.clear_room_steps = 0
         self.pickup_chase_steps = 0
         self.button_sweep_idx = 0
+        self.dmg_since_progress_reset = 0.0
 
         self.room_dmg_reward_by_idx = {}
         self.room_visit_counts = {}
@@ -426,6 +427,7 @@ class IsaacCombatEnv(gym.Env):
         self.clear_room_steps = 0
         self.pickup_chase_steps = 0
         self.button_sweep_idx = 0
+        self.dmg_since_progress_reset = 0.0
         self.room_dmg_reward_by_idx = {}
         self.room_visit_counts = {state["room_idx"]: 1}
         self.best_target_dist_by_room = {}
@@ -481,6 +483,7 @@ class IsaacCombatEnv(gym.Env):
             self.button_sweep_idx = 0
             self.sweep_target_dist = None
             self.room_dmg_taken = 0.0
+            self.dmg_since_progress_reset = 0.0
             self.room_visit_counts[curr_room] = self.room_visit_counts.get(curr_room, 0) + 1
 
             if curr_room not in self.visited_rooms:
@@ -495,7 +498,7 @@ class IsaacCombatEnv(gym.Env):
             self.prev_total_enemy_hp = sum(e[4] for e in state["enemies"])
             self.prev_enemy_count = len(state["enemies"])
 
-            # 2-tick doorway brake when entering an active combat/boss room so Isaac stops cleanly at the entrance
+            # 2-tick doorway brake when entering an active combat/boss room
             if not state["is_clear"] and len(state["enemies"]) > 0:
                 for _ in range(2):
                     try:
@@ -506,25 +509,29 @@ class IsaacCombatEnv(gym.Env):
 
         self._update_floor_graph(state)
 
-        # 2. Aggressive combat damage & kill bonus (capped per room_idx across the floor)
+        # 2. Aggressive combat damage & kill bonus
         curr_enemy_hp = sum(e[4] for e in state["enemies"])
         curr_enemy_count = len(state["enemies"])
-        max_room_dmg_reward = 16.0 if is_boss_room else 5.0
+        max_room_dmg_reward = 45.0 if is_boss_room else 6.0
         earned_in_room = self.room_dmg_reward_by_idx.get(curr_room, 0.0)
 
         if curr_enemy_hp < self.prev_total_enemy_hp:
             dmg_dealt = self.prev_total_enemy_hp - curr_enemy_hp
-            raw_dmg_rew = min(dmg_dealt * 0.10, 3.0)
+            self.dmg_since_progress_reset += dmg_dealt
+            raw_dmg_rew = min(dmg_dealt * 0.12, 3.0)
             allowed_rew = max(0.0, max_room_dmg_reward - earned_in_room)
             actual_dmg_rew = min(raw_dmg_rew, allowed_rew)
             if actual_dmg_rew > 0.0:
                 reward += actual_dmg_rew
                 self.room_dmg_reward_by_idx[curr_room] = earned_in_room + actual_dmg_rew
+            # Require sustained damage (>= 10 HP) so single stray tears don't stall boss fights forever
+            if self.dmg_since_progress_reset >= 10.0:
                 made_progress = True
+                self.dmg_since_progress_reset = 0.0
 
         if curr_enemy_count < self.prev_enemy_count and earned_in_room < max_room_dmg_reward:
             kills = self.prev_enemy_count - curr_enemy_count
-            kill_bonus = (4.5 if is_boss_room else 0.65) * kills
+            kill_bonus = (6.0 if is_boss_room else 0.75) * kills
             reward += kill_bonus
             self.room_dmg_reward_by_idx[curr_room] = min(
                 max_room_dmg_reward, self.room_dmg_reward_by_idx.get(curr_room, 0.0) + kill_bonus
@@ -534,7 +541,7 @@ class IsaacCombatEnv(gym.Env):
         self.prev_total_enemy_hp = curr_enemy_hp
         self.prev_enemy_count = curr_enemy_count
 
-        # 3. Balanced damage penalty (-2.0 per half-heart so Room 2 stays net-positive to fight)
+        # 3. Balanced damage penalty
         if state["hp"] < self.prev_hp:
             hp_lost = self.prev_hp - state["hp"]
             self.room_dmg_taken += hp_lost
@@ -543,9 +550,9 @@ class IsaacCombatEnv(gym.Env):
             reward += (state["hp"] - self.prev_hp) * 1.0
         self.prev_hp = state["hp"]
 
-        # 4. Room clear + Flawless (no-damage) combat bonus
+        # 4. Room clear + Flawless combat bonus
         if state["is_clear"] and not self.prev_is_clear:
-            clear_bonus = 7.0 if is_boss_room else 3.0
+            clear_bonus = 12.0 if is_boss_room else 3.0
             flawless_bonus = 3.0 if self.room_dmg_taken == 0 else 0.0
             reward += clear_bonus + flawless_bonus
             made_progress = True
@@ -553,7 +560,7 @@ class IsaacCombatEnv(gym.Env):
 
         # 5. Collectible / Pickup acquisition
         if state["item_count"] > self.prev_item_count:
-            reward += 3.5 * (state["item_count"] - self.prev_item_count)
+            reward += 4.0 * (state["item_count"] - self.prev_item_count)
             self.pickup_chase_steps = 0
             made_progress = True
         elif state["is_clear"] and len(state["pickups"]) < self.prev_pickup_count:
@@ -563,10 +570,15 @@ class IsaacCombatEnv(gym.Env):
         self.prev_item_count = state["item_count"]
         self.prev_pickup_count = len(state["pickups"])
 
-        # 6. Anti-corner-camping, projectile avoidance & mobile mid-range kiting
+        # 6. Anti-corner-camping arena repulsion, projectile avoidance & circle-strafing
         px, py = state["pos"]
-        speed = math.hypot(state["vel"][0], state["vel"][1])
+        vx, vy = state["vel"]
+        speed = math.hypot(vx, vy)
         is_shooting = (abs(sx) + abs(sy)) > 0.0
+        tl_x, tl_y, br_x, br_y = state["bounds"]
+        cx, cy = (tl_x + br_x) * 0.5, (tl_y + br_y) * 0.5
+        half_w = max((br_x - tl_x) * 0.5, 1.0)
+        half_h = max((br_y - tl_y) * 0.5, 1.0)
 
         if len(state["projectiles"]) > 0:
             nearest_b = min(state["projectiles"], key=lambda b: math.hypot(b[0] - px, b[1] - py))
@@ -578,12 +590,21 @@ class IsaacCombatEnv(gym.Env):
                 reward -= scale * (1.0 - bdist / 65.0)
 
         if len(state["enemies"]) > 0:
+            # Strong arena perimeter / corner repulsion so Isaac circle-strafes instead of pinning in corners
+            norm_x = abs(px - cx) / half_w
+            norm_y = abs(py - cy) / half_h
+            max_norm = max(norm_x, norm_y)
+            if norm_x > 0.70 and norm_y > 0.70:
+                reward -= 0.12 if is_boss_room else 0.07
+            elif max_norm > 0.80:
+                reward -= 0.06 if is_boss_room else 0.035
+
             inner_walls = state["wall_sensors"][0:16:2]
             inner_wall_hits = sum(1 for w in inner_walls if w > 0.5)
-            if inner_wall_hits >= 3:
-                reward -= 0.020 * (inner_wall_hits - 2)
+            if inner_wall_hits >= 2:
+                reward -= 0.025 * (inner_wall_hits - 1)
             if speed < 1.2:
-                reward -= 0.015
+                reward -= 0.020
 
             nearest_e = min(state["enemies"], key=lambda e: math.hypot(e[0] - px, e[1] - py))
             edx, edy = nearest_e[0] - px, nearest_e[1] - py
@@ -591,16 +612,19 @@ class IsaacCombatEnv(gym.Env):
             if edist < 75.0:
                 reward -= 0.045 * (1.0 - edist / 75.0)
             elif is_shooting and speed >= 1.2 and 100.0 <= edist <= 265.0:
-                aim_align = (sx * (edx / edist)) + (sy * (edy / edist))
+                ux, uy = edx / edist, edy / edist
+                aim_align = (sx * ux) + (sy * uy)
                 if aim_align > 0.6:
-                    reward += 0.006
+                    # Extra reward for perpendicular circle-strafing around bosses/enemies
+                    tangential_speed = abs((vx * -uy) + (vy * ux))
+                    strafe_bonus = 0.008 if tangential_speed > 1.2 else 0.0
+                    reward += 0.006 + strafe_bonus
         else:
             if is_shooting:
                 reward -= 0.005
 
         # 7. Floor-persistent frontier navigation & button-room sweep
         if not state["is_clear"] and len(state["enemies"]) == 0:
-            # Button/plate room sweep
             nav_target = self._compute_nav_target(state)
             if nav_target is not None:
                 dist = math.hypot(nav_target[0] - px, nav_target[1] - py)
@@ -629,11 +653,11 @@ class IsaacCombatEnv(gym.Env):
         else:
             self.clear_room_steps = 0
 
-        # 8. Reset on death (hp <= 0) OR 25s of zero progress
+        # 8. Reset on death, stagnation, or hard 2400-step episode cap
         if made_progress:
             self.no_progress_steps = 0.0
         elif len(state["enemies"]) > 0:
-            self.no_progress_steps += 0.20 if is_boss_room else 0.40
+            self.no_progress_steps += 0.50 if is_boss_room else 0.45
         else:
             self.no_progress_steps += 1.0
 
@@ -641,7 +665,7 @@ class IsaacCombatEnv(gym.Env):
         if terminated:
             reward -= 4.0
 
-        stagnated = self.no_progress_steps >= self.max_no_progress
+        stagnated = (self.no_progress_steps >= self.max_no_progress) or (self.step_count >= 2400)
         if stagnated:
             reward -= 5.0
 
