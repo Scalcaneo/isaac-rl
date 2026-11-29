@@ -134,7 +134,6 @@ def train():
 
     env_fns = [make_env(base_port + i) for i in range(num_envs)]
     envs = AsyncVectorEnv(env_fns)
-
     obs_dim = envs.single_observation_space.shape[0]
     move_dim, shoot_dim = envs.single_action_space.nvec
 
@@ -161,7 +160,8 @@ def train():
     ep_lengths = np.zeros(num_envs, dtype=np.int32)
     completed_returns = deque(maxlen=20)
     completed_rooms = deque(maxlen=20)
-    best_avg_score = -float("inf")
+    best_avg_score = 10.0
+    #best_avg_score = -float("inf")
 
     start_time = time.time()
 
@@ -284,7 +284,7 @@ def train():
             )
 
             composite_score = avg_ret + (avg_rooms * 2.0)
-            if len(completed_returns) >= 10 and composite_score > best_avg_score:
+            if len(completed_returns) >= 15 and avg_ret > 4.0 and composite_score > best_avg_score:
                 best_avg_score = composite_score
                 torch.save(agent.state_dict(), os.path.join(checkpoint_dir, "ppo_isaac_v2_best.pt"))
                 print(f"  [New Best Model] Avg20 Return: {avg_ret:+.2f} | Avg20 Rooms: {avg_rooms:.1f}")
