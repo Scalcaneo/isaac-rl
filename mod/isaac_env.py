@@ -8,8 +8,8 @@ from gymnasium import spaces
 
 class IsaacCombatEnv(gym.Env):
     """
-    Custom Gymnasium environment for aggressive, low-damage combat, boss fights,
-    and full-floor exploration in The Binding of Isaac: Rebirth.
+    Custom Gymnasium environment for aggressive, low-damage combat and full-floor exploration
+    in The Binding of Isaac.
     """
 
     metadata = {"render_modes": ["human"]}
@@ -74,33 +74,38 @@ class IsaacCombatEnv(gym.Env):
     MAX_PROJECTILES = 5
     MAX_DOORS = 4
     MAX_PICKUPS = 3
-    MAX_EPISODE_STEPS = 2000
 
-    def __init__(self, host: str = "0.0.0.0", port: int = 5555, max_no_progress: int = 750):
+    def __init__(
+        self,
+        host: str = "0.0.0.0",
+        port: int = 5555,
+        max_no_progress: int = 600,
+        max_episode_steps: int = 2000,
+    ):
         super().__init__()
         self.host = host
         self.port = port
         self.max_no_progress = max_no_progress
+        self.max_episode_steps = max_episode_steps
 
         self.no_progress_steps = 0.0
         self.clear_room_steps = 0
         self.pickup_chase_steps = 0
         self.button_sweep_idx = 0
         self.dmg_since_progress_reset = 0.0
+        self.boss_kills = 0
+        self.last_pos = None
+        self.stuck_ticks = 0
 
         self.room_dmg_reward_by_idx = {}
         self.room_visit_counts = {}
         self.best_target_dist_by_room = {}
         self.room_dmg_taken = 0.0
 
-        self.boss_kills = 0
-        self.last_pos = None
-        self.stuck_ticks = 0
-
         self.action_space = spaces.MultiDiscrete([len(self.MOVE_MAP), len(self.SHOOT_MAP)])
 
-        # 6 (self) + 2 (frontier compass) + 16 (wall sensors) + 8 (room type)
-        # + 25 (enemies) + 25 (projectiles) + 20 (doors) + 12 (pickups) = 114
+        # 6 (self) + 2 (frontier compass dx, dy) + 16 (wall sensors) + 8 (room)
+        # + 25 (enemies) + 25 (projs) + 20 (doors) + 12 (pickups) = 114
         obs_dim = (
             6
             + 2
@@ -285,7 +290,7 @@ class IsaacCombatEnv(gym.Env):
     def _compute_nav_target(self, state: dict):
         px, py = state["pos"]
 
-        # Uncleared room with 0 enemies = floor buttons/plates; sweep quadrants
+        # Uncleared room with 0 enemies = floor buttons/plates; sweep room quadrants to press them
         if not state["is_clear"] and len(state["enemies"]) == 0:
             tl_x, tl_y, br_x, br_y = state["bounds"]
             cx, cy = (tl_x + br_x) * 0.5, (tl_y + br_y) * 0.5
@@ -334,7 +339,7 @@ class IsaacCombatEnv(gym.Env):
             1.0 if state["is_clear"] else 0.0,
         ]
 
-        # 2. Frontier Compass (2 floats)
+        # 2. Frontier Compass: normalized vector to next unexplored room/pickup/button sweep (2 floats)
         nav_target = self._compute_nav_target(state)
         if nav_target is not None:
             obs.extend([(nav_target[0] - px) / room_w, (nav_target[1] - py) / room_h])
@@ -374,7 +379,7 @@ class IsaacCombatEnv(gym.Env):
             obs.extend([dx, dy, bvx / 15.0, bvy / 15.0, math.hypot(dx, dy)])
         obs.extend([0.0] * (5 * (self.MAX_PROJECTILES - len(sorted_projs))))
 
-        # 7. Doors sorted by unvisited first, then distance (20 floats)
+        # 7. Doors sorted by unvisited first, then distance (4 * 5 = 20 floats)
         sorted_doors = sorted(
             state["doors"],
             key=lambda d: (1 if d[4] in self.visited_rooms else 0, math.hypot(d[0] - px, d[1] - py)),
@@ -391,7 +396,7 @@ class IsaacCombatEnv(gym.Env):
             ])
         obs.extend([0.0] * (5 * (self.MAX_DOORS - len(sorted_doors))))
 
-        # 8. Nearest Pickups / Pedestal Items (12 floats)
+        # 8. Nearest Pickups / Pedestal Items (3 * 4 = 12 floats)
         sorted_pickups = sorted(
             state["pickups"], key=lambda p: math.hypot(p[0] - px, p[1] - py)
         )[: self.MAX_PICKUPS]
@@ -434,14 +439,14 @@ class IsaacCombatEnv(gym.Env):
         self.pickup_chase_steps = 0
         self.button_sweep_idx = 0
         self.dmg_since_progress_reset = 0.0
+        self.boss_kills = 0
+        self.last_pos = state["pos"]
+        self.stuck_ticks = 0
+
         self.room_dmg_reward_by_idx = {}
         self.room_visit_counts = {state["room_idx"]: 1}
         self.best_target_dist_by_room = {}
         self.room_dmg_taken = 0.0
-
-        self.boss_kills = 0
-        self.last_pos = state["pos"]
-        self.stuck_ticks = 0
 
         self.prev_hp = state["hp"]
         self.prev_total_enemy_hp = sum(e[4] for e in state["enemies"])
@@ -466,7 +471,7 @@ class IsaacCombatEnv(gym.Env):
         return self._build_obs(state), {
             "rooms_visited": len(self.visited_rooms),
             "boss_killed": False,
-            "boss_kills": self.boss_kills,
+            "boss_kills": 0,
         }
 
     def step(self, action):
@@ -484,17 +489,20 @@ class IsaacCombatEnv(gym.Env):
             return obs, 0.0, False, True, info
 
         self.step_count += 1
+
         reward = -0.002
         made_progress = False
         is_boss_room = state["room_type"] in (5, 6)
 
-        # Physical stuck-on-wall/rock/corner detector
+        # Physical stuck detector (pushing into rocks/corners without moving)
         px, py = state["pos"]
         if self.last_pos is not None and (abs(mx) + abs(my)) > 0.0:
             if math.hypot(px - self.last_pos[0], py - self.last_pos[1]) < 1.5:
                 self.stuck_ticks += 1
             else:
                 self.stuck_ticks = 0
+        else:
+            self.stuck_ticks = 0
         self.last_pos = (px, py)
 
         if self.stuck_ticks > 15:
@@ -553,8 +561,8 @@ class IsaacCombatEnv(gym.Env):
             if actual_dmg_rew > 0.0:
                 reward += actual_dmg_rew
                 self.room_dmg_reward_by_idx[curr_room] = earned_in_room + actual_dmg_rew
-            # Require sustained damage (>= 10 HP) so single stray tears don't stall boss fights
-            if self.dmg_since_progress_reset >= 10.0:
+            # Require sustained damage (>= 12 HP) so stray tears don't stall boss fights forever
+            if self.dmg_since_progress_reset >= 12.0:
                 made_progress = True
                 self.dmg_since_progress_reset = 0.0
 
@@ -579,10 +587,10 @@ class IsaacCombatEnv(gym.Env):
             reward += (state["hp"] - self.prev_hp) * 1.0
         self.prev_hp = state["hp"]
 
-        # 4. Room clear + Flawless + Boss kill tracking
+        # 4. Room clear + Flawless combat bonus + Boss Kill tracking
         boss_killed_now = False
         if state["is_clear"] and not self.prev_is_clear:
-            clear_bonus = 15.0 if state["room_type"] == 5 else (8.0 if is_boss_room else 3.0)
+            clear_bonus = 12.0 if is_boss_room else 3.0
             flawless_bonus = 3.0 if self.room_dmg_taken == 0 else 0.0
             reward += clear_bonus + flawless_bonus
             made_progress = True
@@ -626,9 +634,9 @@ class IsaacCombatEnv(gym.Env):
             norm_y = abs(py - cy) / half_h
             max_norm = max(norm_x, norm_y)
             if norm_x > 0.70 and norm_y > 0.70:
-                reward -= 0.12 if is_boss_room else 0.07
+                reward -= 0.14 if is_boss_room else 0.08
             elif max_norm > 0.80:
-                reward -= 0.06 if is_boss_room else 0.035
+                reward -= 0.07 if is_boss_room else 0.04
 
             inner_walls = state["wall_sensors"][0:16:2]
             inner_wall_hits = sum(1 for w in inner_walls if w > 0.5)
@@ -683,11 +691,11 @@ class IsaacCombatEnv(gym.Env):
         else:
             self.clear_room_steps = 0
 
-        # 8. Reset on death, stagnation, or hard MAX_EPISODE_STEPS ceiling
+        # 8. Reset on death, stagnation, or hard 2000-step episode cap
         if made_progress:
             self.no_progress_steps = 0.0
         elif len(state["enemies"]) > 0:
-            self.no_progress_steps += 0.50 if is_boss_room else 0.45
+            self.no_progress_steps += 0.55 if is_boss_room else 0.50
         else:
             self.no_progress_steps += 1.0
 
@@ -695,11 +703,12 @@ class IsaacCombatEnv(gym.Env):
         if terminated:
             reward -= 4.0
 
-        stagnated = (self.no_progress_steps >= self.max_no_progress) or (self.step_count >= self.MAX_EPISODE_STEPS)
+        stagnated = (self.no_progress_steps >= self.max_no_progress) or (self.step_count >= self.max_episode_steps)
         if stagnated:
             reward -= 5.0
 
         truncated = stagnated
+
         info = {
             "rooms_visited": len(self.visited_rooms),
             "boss_killed": boss_killed_now,
