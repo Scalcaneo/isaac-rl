@@ -1,14 +1,18 @@
 param(
-    [int]$Envs = 8,
+    [int]$Envs = 12,
+    [int]$BossEnvs = 3,
     [int]$Steps = 4000000,
     [int]$BasePort = 5555,
     [byte]$StartKeyVk = 0x0D, # 0x0D = Enter (scan 0x1C), 0x20 = Spacebar (scan 0x39)
-    [switch]$Fresh
+    [switch]$Fresh,
+    [switch]$NoFromV2,
+    [switch]$ResetCritic
 )
 
 $GameDir = "C:\Program Files (x86)\Steam\steamapps\common\The Binding of Isaac Rebirth"
 $ExePath = Join-Path $GameDir "isaac-ng.exe"
 $ModDir  = $PSScriptRoot
+$CkptDir = Join-Path $ModDir "checkpoints"
 
 $AppIdFile = Join-Path $GameDir "steam_appid.txt"
 if (-not (Test-Path $AppIdFile)) {
@@ -16,7 +20,7 @@ if (-not (Test-Path $AppIdFile)) {
 }
 
 $LauncherScript = {
-    param($GameDir, $ExePath, $ModDir, $Envs, $BasePort, $StartKeyVk)
+    param($GameDir, $ExePath, $ModDir, $Envs, $BossEnvs, $BasePort, $StartKeyVk)
 
     Add-Type @"
 using System;
@@ -132,6 +136,9 @@ public class NativeInput {
 "@
 
     [ushort]$StartScan = if ($StartKeyVk -eq 0x20) { 0x39 } else { 0x1C }
+    [int]$SafeBoss = [Math]::Max(0, [Math]::Min($BossEnvs, $Envs))
+    [int]$FloorEnvs = $Envs - $SafeBoss
+    [int]$BossStartPort = $BasePort + $FloorEnvs
 
     function Send-ScanKey([System.Diagnostics.Process]$Proc, [ushort]$Scan, [bool]$Extended, [int]$WaitAfterMs = 500) {
         if ($Proc.HasExited) { return $false }
@@ -158,26 +165,27 @@ public class NativeInput {
             Start-Sleep -Milliseconds 500
         }
 
-        # Wait for intro to load
         Start-Sleep -Milliseconds 4200
 
-        # 1. Two Start
         if (-not (Send-ScanKey $Proc $StartScan $false 650)) { return }
         if (-not (Send-ScanKey $Proc $StartScan $false 1600)) { return }
 
-        # 2. Two Right Arrow (hardware scan code 0x4D + Extended flag)
         if (-not (Send-ScanKey $Proc 0x4D $true 500)) { return }
         if (-not (Send-ScanKey $Proc 0x4D $true 500)) { return }
 
-        # 3. Two Start
         if (-not (Send-ScanKey $Proc $StartScan $false 750)) { return }
         Send-ScanKey $Proc $StartScan $false 500 | Out-Null
     }
 
     function Start-IsaacInstance([int]$Index, [int]$Port) {
+        $IsBoss = ($Index -ge $FloorEnvs)
         $env:ISAAC_RL_PORT = "$Port"
+        $env:ISAAC_RL_BOSS = if ($IsBoss) { "1" } else { "0" }
+        $env:ISAAC_RL_BOSS_START_PORT = "$BossStartPort"
         Set-Content -Path (Join-Path $ModDir "port.txt") -Value "$Port" -NoNewline
-        Write-Host "[Launcher] Spawning Isaac instance $($Index + 1)/$Envs on port $Port..."
+
+        $RoleTag = if ($IsBoss) { "BOSS-ARENA" } else { "FULL-FLOOR" }
+        Write-Host "[Launcher] Spawning Isaac instance $($Index + 1)/$Envs on port $Port ($RoleTag)..."
         $Proc = Start-Process -FilePath $ExePath -ArgumentList "--luadebug" -WorkingDirectory $GameDir -PassThru
         Send-MenuSequence -Proc $Proc
         return $Proc
@@ -189,9 +197,10 @@ public class NativeInput {
     for ($i = 0; $i -lt $Envs; $i++) {
         $Port = $BasePort + $i
         $GameProcs[$i] = Start-IsaacInstance -Index $i -Port $Port
+        Start-Sleep -Milliseconds 1500
     }
 
-    Write-Host "[Launcher] All $Envs instances launched. Watchdog active." -ForegroundColor Green
+    Write-Host "[Launcher] All $Envs instances launched ($FloorEnvs full-floor, $SafeBoss boss-arena). Watchdog active." -ForegroundColor Green
 
     while ($true) {
         Start-Sleep -Seconds 5
@@ -206,14 +215,51 @@ public class NativeInput {
     }
 }
 
-$Job = Start-Job -ScriptBlock $LauncherScript -ArgumentList $GameDir, $ExePath, $ModDir, $Envs, $BasePort, $StartKeyVk
+$Job = Start-Job -ScriptBlock $LauncherScript -ArgumentList $GameDir, $ExePath, $ModDir, $Envs, $BossEnvs, $BasePort, $StartKeyVk
 
 try {
-    $PyArgs = @(".\train_ppo.py", "--envs", $Envs, "--steps", $Steps, "--port", $BasePort)
-    if ($Fresh) { $PyArgs += "--fresh" }
+    $Attempt = 0
+    $MaxRestarts = 8
 
-    Write-Host "[Launcher] Starting PPO trainer in foreground with $Envs instances..." -ForegroundColor Cyan
-    & python @PyArgs
+    while ($Attempt -le $MaxRestarts) {
+        $PyArgs = @(".\train_ppo.py", "--envs", $Envs, "--boss-envs", $BossEnvs, "--steps", $Steps, "--port", $BasePort)
+
+        if ($Attempt -eq 0) {
+            if ($Fresh) {
+                $PyArgs += "--fresh"
+            } elseif (-not $NoFromV2) {
+                $PyArgs += "--from-v2"
+            }
+            if ($ResetCritic) { $PyArgs += "--reset-critic" }
+        } else {
+            $LatestCkpt = Join-Path $CkptDir "ppo_isaac_v3_latest.pt"
+            if (-not (Test-Path $LatestCkpt)) {
+                $LatestCkpt = Join-Path $CkptDir "ppo_isaac_v3_best.pt"
+            }
+            if (Test-Path $LatestCkpt) {
+                Write-Host "[Launcher] Auto-resuming from $LatestCkpt (restart #$Attempt)..." -ForegroundColor Yellow
+                $PyArgs += @("--resume", $LatestCkpt)
+            }
+        }
+
+        Write-Host "[Launcher] Starting PPO trainer with $Envs instances ($BossEnvs boss-arena)..." -ForegroundColor Cyan
+        & python @PyArgs
+        $ExitCode = $LASTEXITCODE
+
+        if ($ExitCode -eq 0) {
+            Write-Host "[Launcher] PPO trainer completed cleanly." -ForegroundColor Green
+            break
+        }
+
+        $Attempt++
+        if ($Attempt -gt $MaxRestarts) {
+            Write-Host "[Launcher] Max auto-restarts ($MaxRestarts) reached; stopping." -ForegroundColor Red
+            break
+        }
+
+        Write-Host "[Launcher] Trainer exited unexpectedly (code $ExitCode). Restarting in 5 seconds..." -ForegroundColor Yellow
+        Start-Sleep -Seconds 5
+    }
 }
 finally {
     Write-Host "`n[Launcher] Stopping background watchdog and closing all Isaac instances..." -ForegroundColor Yellow
