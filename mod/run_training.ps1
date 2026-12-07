@@ -1,6 +1,6 @@
 param(
     [int]$Envs = 12,
-    [int]$BossEnvs = 3,
+    [int]$BossEnvs = 0,
     [int]$Steps = 4000000,
     [int]$BasePort = 5555,
     [byte]$StartKeyVk = 0x0D, # 0x0D = Enter (scan 0x1C), 0x20 = Spacebar (scan 0x39)
