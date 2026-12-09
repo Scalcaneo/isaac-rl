@@ -1,6 +1,8 @@
 import socket
 import random
 
+from mod.isaac_env import decode_packet
+
 HOST = "127.0.0.1"
 PORT = 5555
 
@@ -24,20 +26,16 @@ def run_server():
                     print("Isaac disconnected.")
                     break
                 
-                # Parse incoming state packet
-                parts = line.strip().split("|")
-                tick, hp, max_hp, px, py, vx, vy, is_clear, enemy_cnt = parts[:9]
-                
-                if step % 15 == 0:  # Print once per simulated second
-                    print(f"[Tick {tick}] HP: {hp}/{max_hp} | Pos: ({px}, {py}) | Enemies: {enemy_cnt}")
-                
-                # Test reset if Isaac dies (hp == 0)
-                if int(hp) <= 0:
-                    print("Isaac died! Sending RESET command...")
+                state = decode_packet(line)
+                if step % 10 == 0 or state["outcome"]:
+                    print(f"[Tick {state['tick']}] HP: {state['hp']}/{state['max_hp']} "
+                          f"| Room: {state['room']} | Enemies: {len(state['enemies'])}")
+
+                if state["outcome"]:
                     conn.sendall(b"RESET\n")
                     step = 0
                     continue
-                
+
                 # Random movement + shooting test
                 mx = random.choice([-1.0, 0.0, 1.0])
                 my = random.choice([-1.0, 0.0, 1.0])

@@ -8,3 +8,5 @@ checkpoints/
 *.pth
 .DS_Store
 port.txt
+AGENTS.md
+/training_stats.txt
